@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - portfolio-runtime-capture
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 jobs:
