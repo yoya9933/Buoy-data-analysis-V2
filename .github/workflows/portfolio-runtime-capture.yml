@@ -9,6 +9,9 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   capture:
     runs-on: ubuntu-latest
@@ -78,6 +81,23 @@ jobs:
           name: buoy-runtime-screenshot
           path: buoy-runtime.png
           if-no-files-found: error
+
+      - name: Publish permanent portfolio screenshot to main
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch origin main
+          git checkout -B portfolio-shot origin/main
+          mkdir -p docs/portfolio
+          cp buoy-runtime.png docs/portfolio/buoy-runtime.png
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/portfolio/buoy-runtime.png
+          if git diff --cached --quiet; then
+            echo "Screenshot already current"
+          else
+            git commit -m "docs: add runtime screenshot for portfolio"
+            git push origin HEAD:main
+          fi
 
       - name: Streamlit log on failure
         if: failure()
