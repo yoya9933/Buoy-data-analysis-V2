@@ -19,10 +19,24 @@
 python -m venv .venv
 source .venv/bin/activate        # Windows: .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
+python scripts/make_demo.py     # 選用：建立合成示範資料
 streamlit run app.py
 ```
 
 開啟 http://localhost:8501 。主要預測頁為 `pages/10_🌊_LSTM模型預測(beta).py`；使用 NODASS / CWA API 前，先複製 `.env.example` 為 `.env` 並填入自己的 credential，存放在本機環境。
+
+## 免金鑰試跑與時間序列回測
+
+`scripts/make_demo.py` 建立 `dataset/buoy/SyntheticDemo.csv`。Streamlit 首頁可直接載入 **SyntheticDemo**；以合成逐小時資料重跑流程，保留原有同名檔案。
+
+```bash
+python scripts/backtest.py dataset/buoy/SyntheticDemo.csv
+python -m unittest discover -s tests -v
+```
+
+獨立回測以持續值基線（沿用最後一筆觀測）與小型 LSTM 比較 1、3、6 小時的 MAE 和 RMSE。資料按時間切為前 80% 訓練、後 20% 測試；排除目標跨越切分點的訓練樣本，只用訓練窗擬合縮放參數。測試輸入使用預測當下已知的數值。結果適用於這組合成資料；真實海況表現須另外以測站觀測回測。
+
+自備資料時，提供含 `time` 欄、ISO 時間戳、連續且無重複的逐小時紀錄，以及有限數值。可用 `--column` 指定預測欄位；`--baseline-only` 只跑持續值基線，免載入 TensorFlow。
 
 ## 目前主要程式入口
 
@@ -267,7 +281,7 @@ python test_api.py
 
 LSTM 頁面用前段資料訓練、後段資料驗證，並以 `val_loss` 監控 EarlyStopping。畫面呈現訓練／驗證集指標；遠期預測以遞迴方式產生。
 
-下一階段的獨立回測採先切分再擬合 scaler、因果式前處理與持續值基線。
+上方的獨立回測另行訓練小型 LSTM，按時間切分並以持續值基線比較；Streamlit 頁面維持原有模型與快取流程。
 
 ## 安全與資料管理
 
