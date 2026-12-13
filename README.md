@@ -2,7 +2,7 @@
 
 ![浮標資料分析平台](https://yoya9933.page/assets/projects/buoy.webp)
 
-以 Streamlit 整合浮標觀測、LSTM 預測與波高／風速門檻判讀的研究原型。讀取本機 CSV 或從 NODASS／CWA API 擷取資料，檢查測站品質、繪製預測曲線，並顯示設定門檻對應的風險等級。
+以 Streamlit 整合浮標觀測、LSTM 預測與波高／風速門檻判讀的分析平台。讀取本機 CSV 或從 NODASS／CWA API 擷取資料，檢查測站品質、繪製預測曲線，並顯示設定門檻對應的風險等級。
 
 > 航行與現場作業以官方海象預報、航行規範及現場判斷為準。
 
