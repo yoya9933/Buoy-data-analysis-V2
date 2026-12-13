@@ -19,10 +19,24 @@
 python -m venv .venv
 source .venv/bin/activate        # Windows: .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
+python scripts/make_demo.py     # 合成示範資料；不覆寫檔案
 streamlit run app.py
 ```
 
 開啟 http://localhost:8501 。主要預測頁為 `pages/10_🌊_LSTM模型預測(beta).py`；使用 NODASS / CWA API 前，先複製 `.env.example` 為 `.env` 並填入自己的 credential（勿提交至 Git）。
+
+## 免金鑰試跑與時間序列回測
+
+上方會建立 `dataset/buoy/SyntheticDemo.csv`。首頁可辨識 **SyntheticDemo**，不用連接 NODASS / CWA。這是可重現的**合成**資料，不是測站觀測或海象驗證；已有同名檔案時不會覆寫。
+
+```bash
+python scripts/backtest.py dataset/buoy/SyntheticDemo.csv
+python -m unittest discover -s tests -v
+```
+
+回測並列「沿用最後觀測值（persistence）」和一個小型 LSTM，在同一組未用於訓練的測試目標比較 1、3、6 小時 MAE 與 RMSE。按時間切 80% 訓練／20% 測試，捨棄目標跨界的訓練窗，測試以當時已知觀測作為輸入，且只用訓練窗估計縮放參數。此腳本的 LSTM 不等同於 Streamlit 頁面已快取的模型。合成資料的數字只驗證流程，**不能拿來當真實預測成效**。
+
+也能傳入自己的逐小時 CSV：須有 `time` 欄、ISO 時間戳記、連續且不重複的時間，以及有限數值。可用 `--column` 選擇欄位；只想跑 baseline 時加 `--baseline-only`，不載入 TensorFlow。
 
 ## 目前主要程式入口
 

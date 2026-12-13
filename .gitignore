@@ -4,3 +4,7 @@
 utils/__pycache__
 dataset
 trained_models
+
+# Python bytecode (new files)
+__pycache__/
+*.py[cod]
