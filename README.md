@@ -2,13 +2,13 @@
 
 ![浮標資料分析平台](https://yoya9933.page/assets/projects/buoy.webp)
 
-以 Streamlit 建立的海洋浮標資料分析與時間序列預測工具。專案可讀取本機浮標觀測 CSV，也包含 NODASS / CWA API 擷取流程；目前主要分析入口聚焦在測站資料載入、資料品質檢查、LSTM 單變量預測、模型快取與依門檻產生的風險判讀。
+以 Streamlit 整合浮標觀測、LSTM 預測與波高／風速門檻判讀的研究原型。讀取本機 CSV 或從 NODASS／CWA API 擷取資料，檢查測站品質、繪製預測曲線，並顯示設定門檻對應的風險等級。
 
-> 供海洋資料分析與航道風險評估參考：整合浮標觀測、LSTM 時間序列預測與波高／風速門檻判讀，產出風險等級與預測圖表。
+> 航行與現場作業以官方海象預報、航行規範及現場判斷為準。
 
 ## 成果與評估摘要
 
-- 延續 **2025 NODASS 海洋大數據競賽特優** 的實作，整理浮標觀測、繪製預測圖表，並依波高與風速門檻提醒航道風險。
+- 整理浮標觀測、繪製預測曲線，並依波高與風速門檻呈現風險等級。
 - 模型頁面提供 Train / Validation RMSE、Pearson correlation、epsilon-based hit rate（`abs(prediction - actual) <= epsilon`）與 loss history，量化模型在訓練與驗證資料上的擬合與預測表現（見「模型驗證方法」）。
 
 ## 快速開始
@@ -265,7 +265,9 @@ python test_api.py
 
 ## 模型驗證方法
 
-LSTM 頁面以時序切分進行訓練與驗證：前段資料用於 training、後段資料用於 validation，EarlyStopping 監控 `val_loss` 並 restore best weights。評估指標包含 Train / Validation RMSE、Pearson correlation、epsilon-based hit rate 與 loss history，呈現模型在歷史觀測序列上的擬合與預測表現；遠期 forecast 以遞迴方式逐步產生。
+LSTM 頁面用前段資料訓練、後段資料驗證，並以 `val_loss` 監控 EarlyStopping。畫面呈現訓練／驗證集指標；遠期預測以遞迴方式產生。
+
+下一階段的獨立回測採先切分再擬合 scaler、因果式前處理與持續值基線。
 
 ## 安全與資料管理
 
