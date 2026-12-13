@@ -4,3 +4,6 @@
 utils/__pycache__
 dataset
 trained_models
+__pycache__/
+*.pyc
+.vscode/
