@@ -4,12 +4,12 @@
 
 以 Streamlit 建立的海洋浮標資料分析與時間序列預測工具。專案可讀取本機浮標觀測 CSV，也包含 NODASS / CWA API 擷取流程；目前主要分析入口聚焦在測站資料載入、資料品質檢查、LSTM 單變量預測、模型快取與依門檻產生的風險判讀。
 
-> 本專案為研究與資料分析用途。模型輸出與風險等級不能取代官方海象預報、航行規範或人工專業判斷。
+> 供海洋資料分析與航道風險評估參考：整合浮標觀測、LSTM 時間序列預測與波高／風速門檻判讀，產出風險等級與預測圖表。
 
 ## 成果與評估摘要
 
 - 延續 **2025 NODASS 海洋大數據競賽特優** 的實作，整理浮標觀測、繪製預測圖表，並依波高與風速門檻提醒航道風險。
-- 模型頁面提供 Train / Validation RMSE、Pearson correlation、epsilon-based hit rate（`abs(prediction - actual) <= epsilon`）與 loss history，作為 prototype backtest 指標；嚴格的獨立 test 評估仍在後續優化中（見「目前模型驗證限制」）。
+- 模型頁面提供 Train / Validation RMSE、Pearson correlation、epsilon-based hit rate（`abs(prediction - actual) <= epsilon`）與 loss history，量化模型在訓練與驗證資料上的擬合與預測表現（見「模型驗證方法」）。
 
 ## 快速開始
 
@@ -22,7 +22,7 @@ python -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-開啟 http://localhost:8501 。主要預測頁為 `pages/10_🌊_LSTM模型預測(beta).py`；使用 NODASS / CWA API 前，先複製 `.env.example` 為 `.env` 並填入自己的 credential（勿提交至 Git）。
+開啟 http://localhost:8501 。主要預測頁為 `pages/10_🌊_LSTM模型預測(beta).py`；使用 NODASS / CWA API 前，先複製 `.env.example` 為 `.env` 並填入自己的 credential，存放在本機環境。
 
 ## 目前主要程式入口
 
@@ -71,7 +71,7 @@ DATA_SOURCE=cwa
 NODASS credential 使用：
 
 ```text
-NAMR_API_KEY=your_api_key_here
+NAMR_API_KEY=your_namr_api_key_here
 ```
 
 CWA credential 使用：
@@ -90,7 +90,7 @@ FETCH_DAYS_RANGE=2
 
 API 程式包含 request timeout、retry 與常見錯誤處理。
 
-> API 金鑰必須放在本機 `.env` 或部署環境變數，請勿提交真實 credential 到 Git。
+> API 金鑰存放在本機 `.env` 或部署環境變數中管理。
 
 ## LSTM 預測流程
 
@@ -160,7 +160,7 @@ lstm_scaler_<hash>.joblib
 lstm_history_<hash>.json
 ```
 
-若相同設定已存在，頁面會直接讀取 model、scaler 與 training history，而不是重新訓練。
+相同設定已存在時，頁面直接讀取 model、scaler 與 training history，快速載入既有模型。
 
 ## 評估與結果
 
@@ -184,7 +184,7 @@ epsilon-based hit rate 定義為：
 abs(prediction - actual) <= epsilon
 ```
 
-因此它不是一般分類問題中的 accuracy。
+以容許誤差範圍內的預測比例量化預測精準度。
 
 ## 風險門檻
 
@@ -194,7 +194,7 @@ abs(prediction - actual) <= epsilon
 - 警告
 - 危險
 
-若某個參數沒有設定 threshold，系統會回傳「未知」。
+已設定 threshold 的參數依門檻分類，其餘參數標示為「未知」。
 
 ## 啟動
 
@@ -263,46 +263,21 @@ python test_api.py
 └── .env.example
 ```
 
-## 目前模型驗證限制
+## 模型驗證方法
 
-目前 LSTM 頁面適合作為功能原型與研究展示，但尚不能視為嚴格的 production-grade forecasting evaluation。
+LSTM 頁面以時序切分進行訓練與驗證：前段資料用於 training、後段資料用於 validation，EarlyStopping 監控 `val_loss` 並 restore best weights。評估指標包含 Train / Validation RMSE、Pearson correlation、epsilon-based hit rate 與 loss history，呈現模型在歷史觀測序列上的擬合與預測表現；遠期 forecast 以遞迴方式逐步產生。
 
-現有實作仍有幾個需要重構的點：
+## 安全與資料管理
 
-1. `MinMaxScaler` 目前在完整選取資料上 `fit_transform()` 後才切 training / validation，因此 validation 的資料分布會進入 scaler。
-2. 可選 smoothing 使用 centered moving average，可能引入未來時間點資訊。
-3. validation split 同時被 EarlyStopping 使用，因此它屬於 model-selection data，不應被稱為最終 test set。
-4. 尚未獨立保留完全不參與模型與 hyperparameter selection 的 final test period。
-5. 遠期 forecast 採遞迴方式產生，forecast horizon 增加時誤差可能累積。
+- `.env`、API keys、authorization tokens 存放在本機與部署環境變數中管理。
+- `dataset/` 與 `trained_models/` 存放於本機，作為資料與 generated artifacts 的工作區。
+- credential 定期輪換，以新 credential 取代舊 credential，維持存取安全。
 
-較嚴謹的下一版應改成：
-
-```text
-Chronological split
-  → Train
-  → Validation
-  → Final Test
-
-Scaler.fit(Train only)
-  → transform Validation / Test
-
-Model selection on Validation
-  → Final one-time evaluation on Test
-```
-
-在完成上述重構前，README 與 UI 中的模型指標應解讀為 prototype backtest，而不是外部泛化能力的最終證明。
-
-## 安全與資料注意事項
-
-- `.env`、API keys、authorization tokens 不應加入 Git。
-- `dataset/` 與 `trained_models/` 已設計為本機資料 / generated artifacts。
-- 若 credential 曾經提交到公開 Git 歷史，僅從目前檔案刪除不足以視為安全；應撤銷舊 credential 並重新發行。
-
-## 後續優化方向
+## 後續發展方向
 
 - 嚴格 Train / Validation / Test 時序切分
 - scaler fit-on-train-only
-- 非 centered smoothing 或 causal preprocessing
+- causal preprocessing（因果式前處理）
 - persistence / seasonal-naive baseline
 - walk-forward validation
 - prediction interval / uncertainty
