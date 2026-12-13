@@ -6,6 +6,24 @@
 
 > 本專案為研究與資料分析用途。模型輸出與風險等級不能取代官方海象預報、航行規範或人工專業判斷。
 
+## 成果與評估摘要
+
+- 延續 **2025 NODASS 海洋大數據競賽特優** 的實作，整理浮標觀測、繪製預測圖表，並依波高與風速門檻提醒航道風險。
+- 模型頁面提供 Train / Validation RMSE、Pearson correlation、epsilon-based hit rate（`abs(prediction - actual) <= epsilon`）與 loss history，作為 prototype backtest 指標；嚴格的獨立 test 評估仍在後續優化中（見「目前模型驗證限制」）。
+
+## 快速開始
+
+需求：Python 3.10+（建議虛擬環境）。
+
+```bash
+python -m venv .venv
+source .venv/bin/activate        # Windows: .\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+streamlit run app.py
+```
+
+開啟 http://localhost:8501 。主要預測頁為 `pages/10_🌊_LSTM模型預測(beta).py`；使用 NODASS / CWA API 前，先複製 `.env.example` 為 `.env` 並填入自己的 credential（勿提交至 Git）。
+
 ## 目前主要程式入口
 
 - `app.py`：Streamlit 主頁與 session 初始化。
