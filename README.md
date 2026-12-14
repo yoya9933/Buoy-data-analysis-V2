@@ -1,139 +1,153 @@
-# 浮標資料分析與航道風險評估平台
+<div align="center">
+
+# 🌊 浮標資料分析與航道風險評估平台 (V2)
+
+**整合 NODASS／CWA 海象 API、LSTM 深度學習時間序列預測與航道風險門檻判讀的 Streamlit 互動式平台**
+
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Streamlit](https://img.shields.io/badge/Streamlit-App-FF4B4B?logo=streamlit&logoColor=white)](https://streamlit.io/)
+[![TensorFlow](https://img.shields.io/badge/TensorFlow-LSTM-FF6F00?logo=tensorflow&logoColor=white)](https://www.tensorflow.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+<br/>
 
 ![浮標資料分析平台](https://yoya9933.page/assets/projects/buoy.webp)
 
-以 Streamlit 整合浮標觀測、LSTM 預測與波高／風速門檻判讀的分析平台。讀取本機 CSV 或從 NODASS／CWA API 擷取資料，檢查測站品質、繪製預測曲線，並顯示設定門檻對應的風險等級。
+</div>
 
-> 航行與現場作業以官方海象預報、航行規範及現場判斷為準。
+> [!NOTE]
+> 航行與現場作業請以官方海象預報、航行規範及現場專業判斷為準。
 
-## 成果與評估摘要
+---
 
-- 整理浮標觀測、繪製預測曲線，並依波高與風速門檻呈現風險等級。
-- 模型頁面提供 Train / Validation RMSE、Pearson correlation、epsilon-based hit rate（`abs(prediction - actual) <= epsilon`）與 loss history，量化模型在訓練與驗證資料上的擬合與預測表現（見「模型驗證方法」）。
+## ✨ 核心亮點與評估摘要
 
-## 快速開始
+本平台以 **Streamlit** 整合海洋浮標觀測資料、**LSTM** 時間序列預測與波高／風速風險門檻判讀。使用者可讀取本機多格式 CSV 或透過 **NODASS / CWA API** 擷取最新海象資料，檢視測站資料品質、訓練或載入快取 LSTM 模型、繪製未來趨勢曲線，並依設定門檻呈現航道風險等級。
 
-需求：Python 3.10+（建議虛擬環境）。
+| 模組 | 功能亮點 |
+| :--- | :--- |
+| 📡 **多元資料整合** | 支援本機多站 CSV（自動處理 UTF-8 / Big5 / CP950 編碼與中英文欄位正規化）與 NODASS / CWA API 即時擷取 |
+| 🧠 **LSTM 時序預測** | 雙層 LSTM + Dropout + EarlyStopping，可自訂預測頻率、步數、`look_back`、平滑視窗與缺失值補值策略 |
+| ⚡ **雜湊模型快取** | 依資料與超參數產生 hash，自動快取模型（`.keras`）、縮放器（`.joblib`）與訓練歷程（`.json`）至 `trained_models/` |
+| 📊 **量化評估指標** | 提供 Train / Validation RMSE、Pearson 相關係數、自訂容許誤差 `epsilon-based hit rate` 與 loss 曲線 |
+| 🚦 **航道風險分級** | 依 `config.json` 內的 `RISK_THRESHOLDS` 自動將預測波高／風速分級為 **安全 / 警告 / 危險** |
+
+---
+
+## 🚀 快速開始
+
+**系統需求**：Python 3.10+（建議使用虛擬環境）
 
 ```bash
+# 1. 建立並啟動虛擬環境
 python -m venv .venv
-source .venv/bin/activate        # Windows: .\.venv\Scripts\Activate.ps1
+source .venv/bin/activate        # Windows PowerShell: .\.venv\Scripts\Activate.ps1
+
+# 2. 安裝相依套件
 python -m pip install -r requirements.txt
+
+# 3. 啟動 Streamlit 應用
 streamlit run app.py
 ```
 
-開啟 http://localhost:8501 。主要預測頁為 `pages/10_🌊_LSTM模型預測(beta).py`；使用 NODASS / CWA API 前，先複製 `.env.example` 為 `.env` 並填入自己的 credential，存放在本機環境。
+啟動後於瀏覽器開啟 `http://localhost:8501`。主要預測頁為 `pages/10_🌊_LSTM模型預測(beta).py`。
 
-## 目前主要程式入口
+### API 連線設定與測試（選用）
 
-- `app.py`：Streamlit 主頁與 session 初始化。
-- `pages/10_🌊_LSTM模型預測(beta).py`：目前主要 LSTM 預測頁面。
-- `utils/helpers.py`：設定載入、CSV 欄位正規化、資料載入與共用 helper。
-- `fetch.py`：NODASS / CWA API 抓取與 CSV 整理。
-- `test_api.py`：API credential / connection smoke test。
-- `config.json`：資料路徑、參數資訊、測站座標與風險門檻。
-- `dataset/buoy/`：本機浮標資料。
-- `trained_models/`：LSTM model / scaler / training history 本機快取。
+若需使用 NODASS 或 CWA API 抓取資料，請先複製 `.env.example` 為本機 `.env` 並填入憑證（詳見 [`API_SETUP.md`](API_SETUP.md) 與 [`API_INTEGRATION_GUIDE.md`](API_INTEGRATION_GUIDE.md)），再執行連線冒煙測試：
 
-## 功能
+```bash
+python test_api.py
+```
 
-### 浮標資料載入
+---
 
-系統可處理：
-
-- 測站子資料夾 + 多個 CSV。
-- `dataset/buoy/` 根目錄中的 standalone CSV。
-- 中文與英文常見欄位名稱。
-- 多種文字編碼，包括 UTF-8、Big5、CP950 等。
-
-`utils/helpers.py` 會將常見中文欄位正規化到既有英文 key，例如：
-
-- `風速` → `Wind_Speed`
-- `示性波高` → `Wave_Height_Significant`
-- `海面溫度` → `Sea_Temperature`
-- `流速` → `Current_Speed`
-- `潮高` → `Tide_Height`
-
-### NODASS / CWA API
-
-`fetch.py` 支援兩種資料來源：
+## 🏗️ 專案結構與程式入口
 
 ```text
+Buoy-data-analysis-V2/
+├── app.py                               # Streamlit 主頁與 session 初始化
+├── pages/
+│   └── 10_🌊_LSTM模型預測(beta).py        # 主要 LSTM 時間序列預測與風險判讀頁面
+├── utils/
+│   ├── helpers.py                       # 設定載入、CSV 欄位正規化、資料載入與共用 helper
+│   └── radar.py                         # 雷達／視覺化輔助工具
+├── fetch.py                             # NODASS / CWA API 擷取與 CSV 整理
+├── test_api.py                          # API credential 與連線 smoke test
+├── config.json                          # 資料路徑、參數資訊、測站座標與風險門檻
+├── API_SETUP.md                         # API 金鑰與環境設定指南
+├── API_INTEGRATION_GUIDE.md             # API 整合說明文件
+├── requirements.txt                     # Python 相依套件
+├── .env.example                         # 環境變數範本
+├── dataset/buoy/                        # 本機浮標觀測資料目錄（工作區）
+└── trained_models/                      # LSTM model / scaler / history 本機快取
+```
+
+---
+
+## 📥 資料載入與 API 整合
+
+### 本機浮標資料載入
+
+系統支援讀取：
+- 測站子資料夾搭配多個 CSV 檔案
+- `dataset/buoy/` 根目錄中的獨立（standalone）CSV
+- 常見中文與英文欄位名稱，以及 UTF-8、Big5、CP950 等多種文字編碼
+
+`utils/helpers.py` 會自動將常見中文欄位正規化至標準英文鍵值：
+
+| 中文欄位 | 正規化鍵值 |
+| :--- | :--- |
+| `風速` | `Wind_Speed` |
+| `示性波高` | `Wave_Height_Significant` |
+| `海面溫度` | `Sea_Temperature` |
+| `流速` | `Current_Speed` |
+| `潮高` | `Tide_Height` |
+
+### NODASS / CWA API 設定
+
+`fetch.py` 支援 `DATA_SOURCE=nodass` 或 `DATA_SOURCE=cwa`，內建 request timeout、retry 與常見錯誤處理。於本機 `.env` 設定：
+
+```env
+# 資料來源（nodass 或 cwa）
 DATA_SOURCE=nodass
-```
 
-或：
-
-```text
-DATA_SOURCE=cwa
-```
-
-NODASS credential 使用：
-
-```text
+# NODASS 憑證
 NAMR_API_KEY=your_namr_api_key_here
-```
 
-CWA credential 使用：
-
-```text
+# CWA 憑證與測站選項
 CWA_AUTHORIZATION=your_cwa_authorization_here
-```
-
-也可設定：
-
-```text
 CWA_STATION_IDS=STATION_A,STATION_B
 FETCH_INTERVAL_HOURS=2
 FETCH_DAYS_RANGE=2
 ```
 
-API 程式包含 request timeout、retry 與常見錯誤處理。
+> [!IMPORTANT]
+> API 金鑰與授權憑證僅存放在本機 `.env` 或部署環境變數中管理，切勿提交至版本控制，並建議定期輪換憑證。
 
-> API 金鑰存放在本機 `.env` 或部署環境變數中管理。
+---
 
-## LSTM 預測流程
+## 🧠 LSTM 預測流程與模型設計
 
-目前 LSTM 頁面採單變量時間序列方式：一次選擇一個測站與一個數值參數，使用歷史觀測值預測未來序列。
+目前 LSTM 頁面採用**單變量時間序列**方式：選定單一測站與數值參數後，以歷史觀測序列預測未來走勢。
 
-### 可調設定
+### 可調參數
 
-- Station
-- Target parameter
-- Forecast frequency：hour / day / week / month / year
-- Forecast horizon
-- Training start / end date
-- Missing-value strategy
-- Moving-average smoothing
-- `look_back`
-- LSTM units
-- Epochs
-- Batch size
-- Dropout
-- Validation split
-- Early stopping patience
-- 自訂 epsilon 命中範圍
+- **資料選擇**：測站（Station）、目標參數（Target parameter）、訓練起訖日期
+- **預測與前處理**：預測頻率（`hour` / `day` / `week` / `month` / `year`）、預測步數（Horizon）、缺失值策略（`ffill` / `bfill` / 線性插補 / `dropna`）、移動平均平滑（Moving-average smoothing）
+- **模型超參數**：`look_back`、LSTM units、Epochs、Batch size、Dropout、Validation split、Early stopping patience、自訂 `epsilon` 命中誤差範圍
 
-### 預處理
+### 前處理與模型架構
 
-目前流程會：
-
-1. 依日期範圍篩選資料。
-2. 使用 Pandas `resample().mean()` 重新取樣。
-3. 依設定進行 `ffill`、`bfill`、linear interpolation 或 dropna。
-4. 可選擇 moving-average smoothing。
-5. 使用 `MinMaxScaler` 對目標數列做縮放。
-6. 依 `look_back` 建立 sequence samples。
-7. 以前段資料做 training、後段資料做 validation。
-
-### 模型結構
-
-目前模型為：
+1. 依日期範圍篩選並以 Pandas `resample().mean()` 重新取樣。
+2. 套用缺失值補值策略與選用之移動平均平滑。
+3. 以 `MinMaxScaler` 進行數值縮放，並依 `look_back` 建立序列樣本。
+4. 以前段資料作為訓練集、後段資料作為驗證集，遠期預測採遞迴方式生成。
 
 ```text
 Input
   ↓
-LSTM(return_sequences=True)
+LSTM (return_sequences=True)
   ↓
 Dropout
   ↓
@@ -144,144 +158,47 @@ Dropout
 Dense(1)
 ```
 
-Loss：`mean_squared_error`
+- **Loss**：`mean_squared_error`　|　**Optimizer**：`adam`　|　**EarlyStopping**：監控 `val_loss` 並 `restore_best_weights`
 
-Optimizer：`adam`
+### 模型快取機制
 
-Early stopping：監控 `val_loss` 並 restore best weights。
-
-## 模型快取
-
-系統會依模型與資料設定產生 hash，並將相同設定的模型快取在 `trained_models/`：
+系統依資料與模型超參數產生雜湊值，將相同設定的訓練結果快取於 `trained_models/`，重複查詢時直接載入：
 
 ```text
-lstm_model_<hash>.keras
-lstm_scaler_<hash>.joblib
-lstm_history_<hash>.json
+trained_models/
+├── lstm_model_<hash>.keras
+├── lstm_scaler_<hash>.joblib
+└── lstm_history_<hash>.json
 ```
 
-相同設定已存在時，頁面直接讀取 model、scaler 與 training history，快速載入既有模型。
+---
 
-## 評估與結果
+## 📈 評估指標與風險門檻
 
-頁面目前可顯示：
+### 頁面評估摘要
 
-- 訓練資料時間範圍與筆數
-- 資料品質摘要
-- Missing percentage
-- Zero / negative values
-- IQR outlier count
-- Train / validation RMSE
-- Pearson correlation
-- epsilon-based hit rate
-- Loss / validation loss history
-- Future forecast curve
-- Risk classification
+- **資料品質**：訓練時間範圍與筆數、缺失率（Missing percentage）、零值／負值統計、IQR 離群值數量
+- **模型表現**：Train / Validation RMSE、Pearson correlation、Loss / Validation loss 歷程曲線
+- **Epsilon 命中率**：以容許誤差範圍內的預測比例量化精準度：
+  ```text
+  abs(prediction - actual) <= epsilon
+  ```
+- **風險分級**：依 `config.json` 中的 `RISK_THRESHOLDS` 將預測值分類為 **安全 / 警告 / 危險**（未設定門檻的參數標示為「未知」）。
 
-epsilon-based hit rate 定義為：
+---
 
-```text
-abs(prediction - actual) <= epsilon
-```
+## 🗺️ 模型驗證說明與後續發展方向
 
-以容許誤差範圍內的預測比例量化預測精準度。
+目前頁面採前段訓練、後段驗證搭配 `val_loss` EarlyStopping，並以遞迴方式產出多步遠期預測。後續規劃演進項目：
 
-## 風險門檻
+- 嚴格 Train / Validation / Test 時序切分與 `scaler` fit-on-train-only
+- 因果式前處理（Causal preprocessing）與 persistence / seasonal-naive 基線比較
+- Walk-forward validation 與預測區間（Prediction interval / uncertainty）
+- 自動化 `pytest` 與 CI 流程
+- 將模型訓練從 Streamlit UI 抽離為獨立離線訓練管線（Offline pipeline）
 
-門檻由 `config.json` 的 `RISK_THRESHOLDS` 提供。概念上會將模型預測值分類成：
+---
 
-- 安全
-- 警告
-- 危險
+## 📄 授權條款
 
-已設定 threshold 的參數依門檻分類，其餘參數標示為「未知」。
-
-## 啟動
-
-建議建立虛擬環境：
-
-```bash
-python -m venv .venv
-```
-
-Windows：
-
-```powershell
-.\.venv\Scripts\Activate.ps1
-```
-
-macOS / Linux：
-
-```bash
-source .venv/bin/activate
-```
-
-安裝依賴：
-
-```bash
-python -m pip install -r requirements.txt
-```
-
-啟動：
-
-```bash
-streamlit run app.py
-```
-
-預設網址：
-
-```text
-http://localhost:8501
-```
-
-## API connection test
-
-先建立不提交至 Git 的 `.env`，再執行：
-
-```bash
-python test_api.py
-```
-
-測試程式會檢查目前 `DATA_SOURCE` 所需 credential 與基本 API response。
-
-## 專案結構
-
-```text
-.
-├── app.py
-├── pages/
-│   └── 10_🌊_LSTM模型預測(beta).py
-├── utils/
-│   └── helpers.py
-├── dataset/
-│   └── buoy/
-├── trained_models/          # local generated cache
-├── fetch.py
-├── test_api.py
-├── config.json
-├── requirements.txt
-└── .env.example
-```
-
-## 模型驗證方法
-
-LSTM 頁面用前段資料訓練、後段資料驗證，並以 `val_loss` 監控 EarlyStopping。畫面呈現訓練／驗證集指標；遠期預測以遞迴方式產生。
-
-下一階段的獨立回測採先切分再擬合 scaler、因果式前處理與持續值基線。
-
-## 安全與資料管理
-
-- `.env`、API keys、authorization tokens 存放在本機與部署環境變數中管理。
-- `dataset/` 與 `trained_models/` 存放於本機，作為資料與 generated artifacts 的工作區。
-- credential 定期輪換，以新 credential 取代舊 credential，維持存取安全。
-
-## 後續發展方向
-
-- 嚴格 Train / Validation / Test 時序切分
-- scaler fit-on-train-only
-- causal preprocessing（因果式前處理）
-- persistence / seasonal-naive baseline
-- walk-forward validation
-- prediction interval / uncertainty
-- 自動化 pytest 與 CI
-- 將 model training 從 Streamlit UI 分離成 offline pipeline
+本專案採用 [MIT License](LICENSE) 授權。
