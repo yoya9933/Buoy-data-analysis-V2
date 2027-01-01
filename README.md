@@ -187,6 +187,33 @@ trained_models/
 
 ---
 
+## 🧪 離線品質檢查與分層回測（R3）
+
+R3 補強純 numpy／pandas 的離線資料品質與極端海況評估能力，無 API 金鑰即可重現：
+
+- **`utils/core.py` 異常偵測**：新增浪高／週期陡度異常（`compute_wave_steepness`、`detect_steepness_anomalies`）、凍結感測器（`detect_frozen_sensor`）、相鄰小時跳變（`detect_spikes`）、缺測連續段與時間缺口（`summarize_missing_runs`、`summarize_time_gaps`）、品質分數（`compute_quality_score`）與整合報告（`build_anomaly_report`）；對空表、全 NaN、單筆與常數序列皆安全。
+- **`scripts/backtest_benchmark.py` 分層評估**：在整體 MAE／RMSE／相關係數之外，加入依實際風險分級（安全／警告／危險／未知）與季節（東北季風季 10–3 月 vs 西南季風／颱風季 4–9 月，依預測目標時間）切片的指標，以及各基線模型的極端事件漏報率（FNR）與誤報率（FPR）；JSON 與繁體中文 Markdown 報告保持位元級確定性。
+
+```bash
+# 離線品質／異常偵測整合報告
+python -c "from utils.core import build_anomaly_report, generate_demo_buoy_data; import json; print(json.dumps(build_anomaly_report(generate_demo_buoy_data(hours=120)), ensure_ascii=False)[:400])"
+
+# 離線分層回測（預設使用確定性示範資料，輸出 JSON + Markdown 至 backtest_output/）
+python scripts/backtest_benchmark.py --hours 504 --output backtest_output
+
+# 以真實觀測 CSV 執行相同分層評估
+python scripts/backtest_benchmark.py --csv <observations.csv> \
+  --targets Wave_Height_Significant,Wind_Speed \
+  --horizons 1,3,6,12 \
+  --models persistence,moving_average,exp_smoothing,linear_trend \
+  --output backtest_output
+
+# 執行全部離線單元與端對端回歸測試
+python -m unittest discover -s tests -v
+```
+
+---
+
 ## 🗺️ 模型驗證說明與後續發展方向
 
 目前頁面採前段訓練、後段驗證搭配 `val_loss` EarlyStopping，並以遞迴方式產出多步遠期預測。後續規劃演進項目：

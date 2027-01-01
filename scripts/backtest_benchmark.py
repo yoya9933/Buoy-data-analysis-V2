@@ -5,6 +5,8 @@
 - 預設使用確定性的示範浮標資料，並包含數個跨越高浪／強風門檻的風暴事件。
 - 可用 --csv 注入真實觀測 CSV（支援單列標頭與 fetch.py 產生的三列標頭格式）。
 - 對 1/3/6/12 小時步長評測 Persistence、滾動移動平均、指數平滑與線性趨勢外推。
+- 額外提供海況風險分級與季節（東北季風季 vs 西南季風／颱風季）分層指標，
+  並統計各基線模型的極端事件漏報率（FNR）與誤報率（FPR）。
 - 輸出確定性 JSON 與繁體中文 Markdown 比較報告，預設不寫入版本控制追蹤區。
 """
 
@@ -53,6 +55,17 @@ MODEL_DISPLAY = {
 }
 RISK_LABELS = [RISK_SAFE, RISK_WARNING, RISK_DANGER, RISK_UNKNOWN]
 POSITIVE_RISK_LABELS = {RISK_WARNING, RISK_DANGER}
+
+SEASON_NORTHEAST = "northeast_monsoon"
+SEASON_SOUTHWEST = "southwest_monsoon"
+SEASON_UNKNOWN = "unknown"
+SEASON_LABELS = {
+    SEASON_NORTHEAST: "東北季風季（10–3月）",
+    SEASON_SOUTHWEST: "西南季風／颱風季（4–9月）",
+    SEASON_UNKNOWN: "未知季節",
+}
+SEASON_ORDER = (SEASON_NORTHEAST, SEASON_SOUTHWEST, SEASON_UNKNOWN)
+NORTHEAST_MONSOON_MONTHS = (10, 11, 12, 1, 2, 3)
 
 DEFAULT_RISK_THRESHOLDS = {
     "Wave_Height_Significant": {"warning": 2.5, "danger": 4.0},
@@ -315,7 +328,77 @@ def compute_risk_metrics(predicted, actual, thresholds: Dict) -> Dict:
         "f1": f1,
         "accuracy": _ratio(tp + tn, known_count),
         "level_hit_rate": _ratio(level_matches, known_count),
+        "false_negative_rate": _ratio(fn, fn + tp),
+        "false_positive_rate": _ratio(fp, fp + tn),
+        "specificity": _ratio(tn, tn + fp),
     }
+
+
+def classify_season(timestamp) -> str:
+    """Map a timestamp to northeast-monsoon vs southwest-monsoon/typhoon season."""
+    if timestamp is None:
+        return SEASON_UNKNOWN
+    try:
+        stamp = pd.Timestamp(timestamp)
+    except (TypeError, ValueError):
+        return SEASON_UNKNOWN
+    if pd.isna(stamp):
+        return SEASON_UNKNOWN
+    if stamp.month in NORTHEAST_MONSOON_MONTHS:
+        return SEASON_NORTHEAST
+    return SEASON_SOUTHWEST
+
+
+def _regression_metrics_block(predicted, actual) -> Dict:
+    metrics = compute_error_metrics(predicted, actual, None)
+    metrics["pearson_r"] = metrics.pop("correlation")
+    return metrics
+
+
+def compute_stratified_metrics(
+    predicted,
+    actual,
+    thresholds: Dict,
+    times=None,
+) -> Dict:
+    """Evaluate regression/risk metrics by actual sea state and season slices."""
+    pred = _as_series(predicted)
+    obs = _as_series(actual)
+    if pred.shape != obs.shape:
+        raise ValueError("predicted and actual must have the same number of values")
+    if times is not None:
+        time_series = pd.Series(times).reset_index(drop=True)
+        if len(time_series) != len(obs):
+            raise ValueError("times must match the number of observations")
+        parsed_times = parse_datetime_values(time_series)
+        season_array = np.array(
+            [classify_season(value) for value in parsed_times], dtype=object
+        )
+    else:
+        season_array = np.array([SEASON_UNKNOWN] * len(obs), dtype=object)
+
+    finite = np.isfinite(pred) & np.isfinite(obs)
+    level_labels = np.array(
+        [evaluate_risk(value, thresholds) for value in obs], dtype=object
+    )
+    sea_state = {}
+    for level in RISK_LABELS:
+        mask = finite & (level_labels == level)
+        sea_state[level] = {
+            "count": int(mask.sum()),
+            "regression": _regression_metrics_block(pred[mask], obs[mask]),
+        }
+
+    season = {}
+    for key in SEASON_ORDER:
+        mask = finite & (season_array == key)
+        season[key] = {
+            "label": SEASON_LABELS[key],
+            "count": int(mask.sum()),
+            "regression": _regression_metrics_block(pred[mask], obs[mask]),
+            "risk": compute_risk_metrics(pred[mask], obs[mask], thresholds),
+        }
+    return {"sea_state": sea_state, "season": season}
 
 
 def evaluate_backtest(
@@ -324,6 +407,7 @@ def evaluate_backtest(
     horizon: int,
     params: Dict[str, float],
     thresholds: Dict,
+    times=None,
 ) -> Dict:
     values = _as_series(series)
     horizon = int(horizon)
@@ -331,16 +415,22 @@ def evaluate_backtest(
         raise ValueError("horizon must be a positive integer")
     if len(values) <= horizon:
         return {
-            "regression": compute_error_metrics([], [], None),
+            "regression": _regression_metrics_block([], []),
             "risk": compute_risk_metrics([], [], thresholds),
+            "stratified": compute_stratified_metrics([], [], thresholds, None),
         }
     predictions = predict_model(model, values, horizon, params)
     origins = predictions[: len(values) - horizon]
     targets = values[horizon:]
-    regression = compute_error_metrics(origins, targets, None)
-    regression["pearson_r"] = regression.pop("correlation")
+    target_times = None
+    if times is not None:
+        time_series = pd.Series(times).reset_index(drop=True)
+        if len(time_series) >= len(values):
+            target_times = time_series.iloc[horizon : horizon + len(targets)]
+    regression = _regression_metrics_block(origins, targets)
     risk = compute_risk_metrics(origins, targets, thresholds)
-    return {"regression": regression, "risk": risk}
+    stratified = compute_stratified_metrics(origins, targets, thresholds, target_times)
+    return {"regression": regression, "risk": risk, "stratified": stratified}
 
 
 def _json_safe(value):
@@ -372,6 +462,12 @@ def run_benchmark(
     available_targets = [target for target in targets if target in frame.columns]
     if not available_targets:
         raise ValueError("資料中找不到任何可評測的目標參數")
+    times = frame["time"] if "time" in frame.columns else pd.Series(dtype="datetime64[ns]")
+    aligned_times = (
+        pd.Series(times).reset_index(drop=True)
+        if len(times) == len(frame) and len(frame) > 0
+        else None
+    )
     metrics_rows = []
     for target in available_targets:
         series = frame[target].to_numpy(dtype=float)
@@ -384,6 +480,7 @@ def run_benchmark(
                     horizon=horizon,
                     params=model_params.get(model, {}),
                     thresholds=thresholds,
+                    times=aligned_times,
                 )
                 metrics_rows.append({
                     "target": target,
@@ -391,9 +488,9 @@ def run_benchmark(
                     "horizon_hours": int(horizon),
                     "regression": result["regression"],
                     "risk": result["risk"],
+                    "stratified": result["stratified"],
                 })
 
-    times = frame["time"] if "time" in frame.columns else pd.Series(dtype="datetime64[ns]")
     metadata = {
         "source": source_description,
         "rows": int(len(frame)),
@@ -406,6 +503,12 @@ def run_benchmark(
         "risk_thresholds": {target: thresholds_map.get(target, {}) for target in available_targets},
         "positive_class": "warning_or_danger",
         "risk_labels": list(RISK_LABELS),
+        "stratification": {
+            "sea_state_levels": list(RISK_LABELS),
+            "seasons": {key: SEASON_LABELS[key] for key in SEASON_ORDER},
+            "season_reference_time": "forecast_target_time",
+            "extreme_event_definition": "actual risk is warning_or_danger",
+        },
     }
     return _json_safe({"metadata": metadata, "metrics": metrics_rows})
 
@@ -520,6 +623,92 @@ def build_markdown_report(results: Dict) -> str:
                         tn=binary["tn"],
                     )
                 )
+        lines.append("")
+
+        lines.append("### 極端事件漏報率與誤報率")
+        lines.append("| 步長 | 模型 | 極端事件數 (TP+FN) | 漏報率 FNR | 誤報率 FPR | 特異度 |")
+        lines.append("|---:|---|---:|---:|---:|---:|")
+        for horizon in metadata["horizons_hours"]:
+            for model in metadata["models"]:
+                matches = [
+                    row for row in target_rows
+                    if row["horizon_hours"] == horizon and row["model"] == model
+                ]
+                if not matches:
+                    continue
+                risk = matches[0]["risk"]
+                binary = risk["binary_confusion_matrix"]
+                lines.append(
+                    "| {h}h | {model} | {events} | {fnr} | {fpr} | {spec} |".format(
+                        h=horizon,
+                        model=MODEL_DISPLAY.get(model, model),
+                        events=binary["tp"] + binary["fn"],
+                        fnr=_format_ratio(risk.get("false_negative_rate")),
+                        fpr=_format_ratio(risk.get("false_positive_rate")),
+                        spec=_format_ratio(risk.get("specificity")),
+                    )
+                )
+        lines.append("")
+
+        lines.append("### 海況分級切片指標（依實際風險等級）")
+        lines.append("| 步長 | 模型 | 海況分級 | 樣本數 | MAE | RMSE | Bias | Pearson r |")
+        lines.append("|---:|---|---|---:|---:|---:|---:|---:|")
+        for horizon in metadata["horizons_hours"]:
+            for model in metadata["models"]:
+                matches = [
+                    row for row in target_rows
+                    if row["horizon_hours"] == horizon and row["model"] == model
+                ]
+                if not matches:
+                    continue
+                sea_state = matches[0]["stratified"]["sea_state"]
+                for level in RISK_LABELS:
+                    stratum = sea_state.get(level, {})
+                    regression = stratum.get("regression", {})
+                    lines.append(
+                        "| {h}h | {model} | {level} | {count} | {mae} | {rmse} | {bias} | {r} |".format(
+                            h=horizon,
+                            model=MODEL_DISPLAY.get(model, model),
+                            level=level,
+                            count=stratum.get("count", 0),
+                            mae=_format_number(regression.get("mae")),
+                            rmse=_format_number(regression.get("rmse")),
+                            bias=_format_number(regression.get("bias")),
+                            r=_format_number(regression.get("pearson_r")),
+                        )
+                    )
+        lines.append("")
+
+        lines.append("### 季節切片指標（依預測目標時間）")
+        lines.append("| 步長 | 模型 | 季節 | 樣本數 | MAE | RMSE | Bias | Pearson r | FNR | FPR |")
+        lines.append("|---:|---|---|---:|---:|---:|---:|---:|---:|---:|")
+        for horizon in metadata["horizons_hours"]:
+            for model in metadata["models"]:
+                matches = [
+                    row for row in target_rows
+                    if row["horizon_hours"] == horizon and row["model"] == model
+                ]
+                if not matches:
+                    continue
+                season = matches[0]["stratified"]["season"]
+                for key in SEASON_ORDER:
+                    stratum = season.get(key, {})
+                    regression = stratum.get("regression", {})
+                    risk = stratum.get("risk", {})
+                    lines.append(
+                        "| {h}h | {model} | {season} | {count} | {mae} | {rmse} | {bias} | {r} | {fnr} | {fpr} |".format(
+                            h=horizon,
+                            model=MODEL_DISPLAY.get(model, model),
+                            season=stratum.get("label", SEASON_LABELS[key]),
+                            count=stratum.get("count", 0),
+                            mae=_format_number(regression.get("mae")),
+                            rmse=_format_number(regression.get("rmse")),
+                            bias=_format_number(regression.get("bias")),
+                            r=_format_number(regression.get("pearson_r")),
+                            fnr=_format_ratio(risk.get("false_negative_rate")),
+                            fpr=_format_ratio(risk.get("false_positive_rate")),
+                        )
+                    )
         lines.append("")
 
         lines.append("### 風險分級混淆矩陣（實際 × 預測）")

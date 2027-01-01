@@ -36,6 +36,27 @@ RISK_WARNING = "警告"
 RISK_DANGER = "危險"
 RISK_UNKNOWN = "未知"
 
+GRAVITY = 9.81
+WAVE_STEEPNESS_MAX = 0.1
+DEFAULT_FROZEN_MIN_RUN = 6
+DEFAULT_EXPECTED_FREQ = "1h"
+
+SPIKE_THRESHOLDS = {
+    "Wave_Height_Significant": 2.5,
+    "Wave_Mean_Period": 8.0,
+    "Wave_Peak_Period": 8.0,
+    "Wave_Main_Direction": 90.0,
+    "Wind_Speed": 15.0,
+    "Wind_Gust_Speed": 20.0,
+    "Wind_Direction": 90.0,
+    "Current_Speed": 2.0,
+    "Current_Direction": 90.0,
+    "Air_Pressure": 10.0,
+    "Air_Temperature": 10.0,
+    "Sea_Temperature": 6.0,
+    "Tide_Height": 5.0,
+}
+
 
 def clean_numeric_series(
     series: pd.Series,
@@ -156,6 +177,352 @@ def analyze_data_quality(df: pd.DataFrame, relevant_params: Optional[Iterable[st
             "is_numeric": True,
         }
     return quality_metrics
+
+
+def compute_wave_steepness(wave_height, period) -> pd.Series:
+    """Compute deep-water wave steepness H / (g T^2 / 2pi); invalid rows -> NaN."""
+    wave = clean_numeric_series(wave_height, param="Wave_Height_Significant")
+    period_series = clean_numeric_series(period, param="Wave_Mean_Period")
+    if len(wave) != len(period_series):
+        raise ValueError("wave_height and period must have the same length")
+    wave_values = wave.to_numpy(dtype=float)
+    period_values = period_series.to_numpy(dtype=float)
+    steepness = np.full(len(wave_values), np.nan, dtype=float)
+    if len(wave_values):
+        valid = (
+            np.isfinite(wave_values)
+            & np.isfinite(period_values)
+            & (period_values > 0.0)
+            & (wave_values >= 0.0)
+        )
+        wavelength = GRAVITY * period_values[valid] ** 2 / (2.0 * math.pi)
+        steepness[valid] = wave_values[valid] / wavelength
+    index = wave.index if isinstance(wave, pd.Series) else pd.RangeIndex(len(steepness))
+    return pd.Series(steepness, index=index, name="wave_steepness")
+
+
+def detect_steepness_anomalies(
+    wave_height,
+    period,
+    max_steepness: float = WAVE_STEEPNESS_MAX,
+    min_steepness: float = 0.0,
+) -> Dict:
+    """Flag wave height/period combinations with implausible steepness."""
+    upper = _as_finite_float(max_steepness)
+    lower = _as_finite_float(min_steepness)
+    if upper is None or lower is None or upper < 0.0 or lower < 0.0 or lower > upper:
+        raise ValueError("steepness thresholds must be finite and satisfy 0 <= min <= max")
+    steepness = compute_wave_steepness(wave_height, period).to_numpy(dtype=float)
+    finite = np.isfinite(steepness)
+    checked_count = int(finite.sum())
+    anomaly_mask = finite & ((steepness > upper) | (steepness < lower))
+    anomaly_count = int(anomaly_mask.sum())
+    max_value = float(np.max(steepness[finite])) if checked_count else float("nan")
+    return {
+        "threshold_min": lower,
+        "threshold_max": upper,
+        "checked_count": checked_count,
+        "anomaly_count": anomaly_count,
+        "anomaly_ratio": (
+            float(anomaly_count / checked_count) if checked_count else None
+        ),
+        "max_steepness": max_value,
+        "anomaly_positions": [int(i) for i in np.where(anomaly_mask)[0]],
+    }
+
+
+def detect_frozen_sensor(
+    series,
+    min_run: int = DEFAULT_FROZEN_MIN_RUN,
+    tolerance: float = 1e-9,
+) -> Dict:
+    """Detect consecutive runs of identical finite values (stuck sensor)."""
+    min_run = int(min_run)
+    if min_run < 2:
+        raise ValueError("min_run must be at least 2")
+    tolerance_value = _as_finite_float(tolerance)
+    if tolerance_value is None or tolerance_value < 0.0:
+        raise ValueError("tolerance must be a finite non-negative number")
+    values = clean_numeric_series(series).to_numpy(dtype=float)
+    total = len(values)
+    frozen_mask = np.zeros(total, dtype=bool)
+    runs = []
+    index = 0
+    valid_count = 0
+    while index < total:
+        if not np.isfinite(values[index]):
+            index += 1
+            continue
+        valid_count += 1
+        end = index + 1
+        while (
+            end < total
+            and np.isfinite(values[end])
+            and abs(values[end] - values[index]) <= tolerance_value
+        ):
+            valid_count += 1
+            end += 1
+        length = end - index
+        if length >= min_run:
+            frozen_mask[index:end] = True
+            runs.append({"start": int(index), "end": int(end - 1), "length": int(length)})
+        index = end
+    frozen_points = int(frozen_mask.sum())
+    return {
+        "min_run": min_run,
+        "tolerance": tolerance_value,
+        "valid_count": int(valid_count),
+        "frozen_run_count": len(runs),
+        "longest_frozen_run": max((run["length"] for run in runs), default=0),
+        "frozen_points": frozen_points,
+        "frozen_ratio": float(frozen_points / valid_count) if valid_count else None,
+        "runs": runs,
+    }
+
+
+def detect_spikes(
+    series,
+    threshold: Optional[float] = None,
+    param: Optional[str] = None,
+) -> Dict:
+    """Detect adjacent-step jumps larger than threshold (or param default)."""
+    values = clean_numeric_series(series, param=param).to_numpy(dtype=float)
+    resolved = threshold
+    if resolved is None:
+        resolved = SPIKE_THRESHOLDS.get(param) if param else None
+    if resolved is None:
+        finite_values = values[np.isfinite(values)]
+        if len(finite_values) >= 2:
+            median = float(np.median(finite_values))
+            mad = float(np.median(np.abs(finite_values - median)))
+            scale = 1.4826 * mad
+            resolved = 8.0 * scale if scale > 1e-12 else 0.0
+        else:
+            resolved = 0.0
+    threshold_value = _as_finite_float(resolved)
+    if threshold_value is None or threshold_value < 0.0:
+        raise ValueError("spike threshold must be a finite non-negative number")
+
+    total = len(values)
+    if total < 2:
+        return {
+            "threshold": threshold_value,
+            "compared_count": 0,
+            "spike_count": 0,
+            "spike_ratio": None,
+            "max_abs_jump": float("nan"),
+            "spike_positions": [],
+        }
+    jumps = np.full(total - 1, np.nan, dtype=float)
+    both_valid = np.isfinite(values[:-1]) & np.isfinite(values[1:])
+    jumps[both_valid] = values[1:][both_valid] - values[:-1][both_valid]
+    finite_jumps = np.isfinite(jumps)
+    compared_count = int(finite_jumps.sum())
+    spike_mask = finite_jumps & (np.abs(jumps) > threshold_value)
+    spike_count = int(spike_mask.sum())
+    max_abs_jump = (
+        float(np.max(np.abs(jumps[finite_jumps]))) if compared_count else float("nan")
+    )
+    return {
+        "threshold": threshold_value,
+        "compared_count": compared_count,
+        "spike_count": spike_count,
+        "spike_ratio": float(spike_count / compared_count) if compared_count else None,
+        "max_abs_jump": max_abs_jump,
+        "spike_positions": [int(i) + 1 for i in np.where(spike_mask)[0]],
+    }
+
+
+def summarize_missing_runs(series, min_length: int = 1) -> Dict:
+    """Summarise consecutive missing-value runs (NaN/sentinel/invalid)."""
+    min_length = int(min_length)
+    if min_length < 1:
+        raise ValueError("min_length must be a positive integer")
+    values = clean_numeric_series(series).to_numpy(dtype=float)
+    total = len(values)
+    missing_mask = ~np.isfinite(values)
+    runs = []
+    index = 0
+    while index < total:
+        if not missing_mask[index]:
+            index += 1
+            continue
+        end = index + 1
+        while end < total and missing_mask[end]:
+            end += 1
+        length = end - index
+        if length >= min_length:
+            runs.append({"start": int(index), "end": int(end - 1), "length": int(length)})
+        index = end
+    return {
+        "total_records": int(total),
+        "missing_count": int(missing_mask.sum()),
+        "missing_run_count": len(runs),
+        "longest_missing_run": max((run["length"] for run in runs), default=0),
+        "runs": runs,
+    }
+
+
+def _parse_expected_step(expected_freq):
+    try:
+        step = pd.Timedelta(expected_freq)
+    except (TypeError, ValueError):
+        text = str(expected_freq).strip()
+        try:
+            step = pd.Timedelta("1" + text) if text and text[0].isalpha() else None
+        except (TypeError, ValueError):
+            step = None
+    if step is None or pd.isna(step) or step <= pd.Timedelta(0):
+        return None
+    return step
+
+
+def summarize_time_gaps(times, expected_freq: str = DEFAULT_EXPECTED_FREQ) -> Dict:
+    """Summarise missing expected timestamps between consecutive observations."""
+    step = _parse_expected_step(expected_freq)
+    if step is None:
+        raise ValueError("expected_freq must be a valid positive pandas frequency")
+    try:
+        parsed = parse_datetime_values(pd.Series(times))
+    except (TypeError, ValueError):
+        parsed = pd.Series(pd.to_datetime(pd.Series(times), errors="coerce"))
+    valid_times = parsed.dropna().drop_duplicates().sort_values().reset_index(drop=True)
+    gaps = []
+    total_missing_steps = 0
+    if len(valid_times) >= 2:
+        for position in range(1, len(valid_times)):
+            previous = valid_times.iloc[position - 1]
+            current = valid_times.iloc[position]
+            delta = current - previous
+            if delta > step:
+                missing_steps = max(0, int(math.ceil(delta / step)) - 1)
+                gaps.append({
+                    "previous": str(previous),
+                    "next": str(current),
+                    "delta": str(delta),
+                    "missing_steps": missing_steps,
+                })
+                total_missing_steps += missing_steps
+    return {
+        "expected_interval": str(step),
+        "timestamp_count": int(len(valid_times)),
+        "gap_count": len(gaps),
+        "total_missing_steps": int(total_missing_steps),
+        "max_missing_steps": max((gap["missing_steps"] for gap in gaps), default=0),
+        "gaps": gaps,
+    }
+
+
+def compute_quality_score(
+    total_records: int,
+    missing_count: int = 0,
+    anomaly_count: int = 0,
+) -> float:
+    """Compute a deterministic 0-100 quality score from missing/anomaly ratios."""
+    total = max(0, int(total_records))
+    if total == 0:
+        return 0.0
+    missing = min(total, max(0, int(missing_count)))
+    anomalies = min(total, max(0, int(anomaly_count)))
+    penalty = (missing + anomalies) / float(total)
+    score = max(0.0, min(100.0, 100.0 * (1.0 - penalty)))
+    return round(float(score), 6)
+
+
+def build_anomaly_report(
+    df: Optional[pd.DataFrame],
+    params: Optional[Iterable[str]] = None,
+    expected_freq: str = DEFAULT_EXPECTED_FREQ,
+    frozen_min_run: int = DEFAULT_FROZEN_MIN_RUN,
+    spike_thresholds: Optional[Dict] = None,
+) -> Dict:
+    """Build a deterministic data-quality/anomaly report for buoy parameters."""
+    parsed_step = _parse_expected_step(expected_freq)
+    empty_gaps = {
+        "expected_interval": str(parsed_step) if parsed_step is not None else None,
+        "timestamp_count": 0,
+        "gap_count": 0,
+        "total_missing_steps": 0,
+        "max_missing_steps": 0,
+        "gaps": [],
+    }
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return {
+            "rows": 0,
+            "parameters": {},
+            "wave_steepness": None,
+            "time_gaps": empty_gaps,
+            "overall_quality_score": None,
+        }
+
+    if params is None:
+        relevant_params = [
+            column for column in df.columns
+            if pd.api.types.is_numeric_dtype(df[column])
+        ]
+    else:
+        relevant_params = [param for param in params if param in df.columns]
+
+    thresholds = spike_thresholds if isinstance(spike_thresholds, dict) else {}
+    parameter_reports: Dict = {}
+    scores = []
+    for param in relevant_params:
+        raw = df[param]
+        total = len(raw)
+        numeric = pd.to_numeric(pd.Series(raw), errors="coerce").astype(float)
+        numeric = numeric.mask(numeric.isin([float(v) for v in MISSING_SENTINELS]))
+        numeric = numeric.mask(~np.isfinite(numeric))
+        bounds = PHYSICAL_BOUNDS.get(param)
+        if bounds is not None:
+            lower, upper = bounds
+            out_of_range_count = int(((numeric < lower) | (numeric > upper)).sum())
+            numeric = numeric.mask((numeric < lower) | (numeric > upper))
+        else:
+            out_of_range_count = 0
+        missing_mask = ~np.isfinite(numeric)
+        missing_count = int(missing_mask.sum())
+        valid_count = int(total - missing_count)
+
+        missing_runs = summarize_missing_runs(numeric)
+        spikes = detect_spikes(numeric, threshold=thresholds.get(param), param=param)
+        frozen = detect_frozen_sensor(numeric, min_run=frozen_min_run)
+        anomaly_points = spikes["spike_count"] + frozen["frozen_points"] + out_of_range_count
+        quality_score = compute_quality_score(total, missing_count, anomaly_points)
+        scores.append(quality_score)
+        parameter_reports[param] = {
+            "total_records": int(total),
+            "valid_count": valid_count,
+            "missing_count": missing_count,
+            "missing_ratio": float(missing_count / total) if total else None,
+            "out_of_range_count": out_of_range_count,
+            "missing_runs": missing_runs,
+            "spikes": spikes,
+            "frozen_sensor": frozen,
+            "quality_score": quality_score,
+        }
+
+    steepness_report = None
+    if (
+        "Wave_Height_Significant" in df.columns
+        and "Wave_Mean_Period" in df.columns
+    ):
+        steepness_report = detect_steepness_anomalies(
+            df["Wave_Height_Significant"], df["Wave_Mean_Period"]
+        )
+
+    if "time" in df.columns:
+        time_gaps = summarize_time_gaps(df["time"], expected_freq)
+    else:
+        time_gaps = empty_gaps
+
+    overall = round(float(np.mean(scores)), 6) if scores else None
+    return {
+        "rows": int(len(df)),
+        "parameters": parameter_reports,
+        "wave_steepness": steepness_report,
+        "time_gaps": time_gaps,
+        "overall_quality_score": overall,
+    }
 
 
 def evaluate_navigability(
