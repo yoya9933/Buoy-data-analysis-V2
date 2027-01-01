@@ -7,3 +7,4 @@ trained_models
 __pycache__/
 *.pyc
 .vscode/
+backtest_output/

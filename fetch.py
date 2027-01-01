@@ -1,13 +1,21 @@
 import schedule
+import sys
 import time
 import requests
 import json
 import csv
 import os
 from os import makedirs, path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from typing import Optional
+
+# Windows 舊主控台可能使用 cp950，無法編碼 emoji 日誌；改用取代字元避免中斷抓取流程。
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
 
 # 加載 .env 文件
 load_dotenv()
@@ -142,13 +150,19 @@ def request_json(url: str, source: str = "nodass", params: Optional[dict] = None
             return response.json()
         except (requests.RequestException, ValueError) as exc:
             last_error = exc
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
             print(f"⚠️ Attempt {attempt} failed: {exc}")
+            # 4xx errors other than rate limiting will not succeed on retry.
+            if status_code is not None and 400 <= status_code < 500 and status_code != 429:
+                break
             if attempt < MAX_RETRIES:
                 time.sleep(5)
     raise RuntimeError(f"All retries failed for URL: {url}") from last_error
 
 
 def iter_time_windows(start_time: datetime, end_time: datetime, max_hours: int = 24):
+    if max_hours is None or max_hours <= 0:
+        raise ValueError("max_hours must be a positive number")
     current = start_time
     while current < end_time:
         window_end = min(current + timedelta(hours=max_hours), end_time)
@@ -300,34 +314,146 @@ def fetch_data(device_id: str):
         print(f"❌ Failed to fetch station {device_id}: {e}")
 
 
+LOCAL_TZ = timezone(timedelta(hours=8))
+
+
+def _parse_time_key(value):
+    """Parse a timestamp string into naive UTC+8 wall time for deduplication."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    parsed = None
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        for fmt in (
+            "%Y/%m/%d %H:%M:%S",
+            "%Y/%m/%d %H:%M",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%d %H:%M",
+        ):
+            try:
+                parsed = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+    if parsed is None:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(LOCAL_TZ).replace(tzinfo=None)
+    return parsed
+
+
+def _read_existing_rows(output):
+    if not path.exists(output) or path.getsize(output) == 0:
+        return []
+    with open(output, mode="r", newline="", encoding="utf-8") as file:
+        raw_rows = list(csv.reader(file))
+    if not raw_rows:
+        return []
+
+    def _clean_row(row):
+        return [str(cell).strip().lstrip("\ufeff") for cell in row]
+
+    start = 0
+    first = _clean_row(raw_rows[0])
+    if first == CSV_CHINESE_COLUMNS:
+        start = 1
+        if len(raw_rows) > 1 and _clean_row(raw_rows[1]) == CSV_COLUMNS:
+            start = 2
+        if len(raw_rows) > 2 and _clean_row(raw_rows[2]) == CSV_UNITS:
+            start = 3
+    elif first == CSV_COLUMNS:
+        start = 1
+        if len(raw_rows) > 1 and _clean_row(raw_rows[1]) == CSV_UNITS:
+            start = 2
+
+    existing = []
+    for raw_row in raw_rows[start:]:
+        if not raw_row or all(str(cell).strip() == "" for cell in raw_row):
+            continue
+        existing.append({
+            column: raw_row[index] if index < len(raw_row) else ""
+            for index, column in enumerate(CSV_COLUMNS)
+        })
+    return existing
+
+
+def _merge_rows(existing_rows, new_rows):
+    """Merge rows by station ID and timestamp, keeping the newest deterministically."""
+    timed_rows = {}
+    untimed_rows = []
+    untimed_keys = {}
+
+    def _station_key(row):
+        return str(row.get("StationID", "") or "").strip()
+
+    def _add(row):
+        station_key = _station_key(row)
+        time_key = _parse_time_key(row.get("time"))
+        if time_key is not None:
+            timed_rows[(time_key, station_key)] = row
+            return
+        raw_time = str(row.get("time", "")).strip()
+        if raw_time:
+            key = (raw_time, station_key)
+            position = untimed_keys.get(key)
+            if position is None:
+                untimed_keys[key] = len(untimed_rows)
+                untimed_rows.append(row)
+            else:
+                untimed_rows[position] = row
+        else:
+            untimed_rows.append(row)
+
+    for row in existing_rows:
+        _add(row)
+    for row in new_rows:
+        _add(row)
+
+    merged = [row for _, row in sorted(timed_rows.items(), key=lambda item: item[0])]
+    merged.extend(untimed_rows)
+    return merged
+
+
 def parse_to_csv(data, device_id):
     if not data:
         print(f"⚠️ No data returned for station {device_id}")
         return
 
     rows = data if isinstance(data, list) else [data]
+    new_rows = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        new_rows.append({key: row.get(key, "") for key in CSV_COLUMNS})
+    if not new_rows:
+        return
+
     # TODO: The beginning of the month may contain data from the previous month
     filename = f"{datetime.now().strftime('%Y%m')}.csv"
     output = path.join(OUTPUT, device_id, filename)
     makedirs(path.dirname(output), exist_ok=True)
 
-    with open(output, mode="a+", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=CSV_COLUMNS)
+    existing_rows = _read_existing_rows(output)
+    merged_rows = _merge_rows(existing_rows, new_rows)
 
-        if file.tell() == 0:
-            # Header have 3 lines: Chinese names, English names, and units
-            chinese_header = {key: value for key, value in zip(CSV_COLUMNS, CSV_CHINESE_COLUMNS)}
-            writer.writerow(chinese_header)
+    temp_output = output + ".tmp"
+    with open(temp_output, mode="w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        # Header have 3 lines: Chinese names, English names, and units
+        writer.writerow(CSV_CHINESE_COLUMNS)
+        writer.writerow(CSV_COLUMNS)
+        writer.writerow(CSV_UNITS)
+        for filtered in merged_rows:
+            writer.writerow([filtered.get(key, "") for key in CSV_COLUMNS])
+    os.replace(temp_output, output)
 
-            writer.writeheader()  # Write English header
-
-            header_units = {key: value for key, value in zip(CSV_COLUMNS, CSV_UNITS)}
-            writer.writerow(header_units)
-
-        for row in rows:
-            filtered = {key: row.get(key, "") for key in CSV_COLUMNS}
-            writer.writerow(filtered)
-            print(f"📝 Appended row: {filtered}")
+    for filtered in new_rows:
+        print(f"📝 Appended row: {filtered}")
 
 
 def fetch_all_devices():

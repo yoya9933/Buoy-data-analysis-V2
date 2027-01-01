@@ -7,11 +7,29 @@ import numpy as np
 import os
 import json
 import re
-import chardet
+try:
+    import chardet
+except ImportError:
+    chardet = None
 
-# Optional: For Matplotlib related functions, if you still use them in other parts of your app
-import matplotlib.pyplot as plt
-import matplotlib.font_manager as fm
+# Optional: Matplotlib is only required for font configuration.
+try:
+    import matplotlib.pyplot as plt
+    import matplotlib.font_manager as fm
+except ImportError:
+    plt = None
+    fm = None
+
+from utils.core import (
+    MISSING_SENTINELS,
+    analyze_data_quality as _core_analyze_data_quality,
+    build_windrose_data,
+    clean_numeric_series,
+    create_sequences as _core_create_sequences,
+    evaluate_navigability,
+    parse_datetime_values,
+    to_naive_local,
+)
 
 # --- 全局配置變數 (在模組載入時初始化) ---
 PARAMETER_INFO = {}
@@ -86,8 +104,10 @@ except Exception as e:
 @st.cache_resource
 def set_chinese_font_for_matplotlib(font_path_full, font_name):
     """設定 Matplotlib 的中文字型。"""
+    if plt is None or fm is None:
+        return
     try:
-        if os.path.exists(font_path_full):
+        if font_path_full and os.path.exists(font_path_full):
             my_font_prop = fm.FontProperties(fname=font_path_full)
             plt.rcParams['font.sans-serif'] = [my_font_prop.get_name()]
             plt.rcParams['axes.unicode_minus'] = False
@@ -110,9 +130,11 @@ CSV_COLUMN_ALIASES = {
     "觀測時間": "time",
     "date": "time",
     "datetime": "time",
+    "測站編號": "StationID",
     "風速": "Wind_Speed",
     "陣風": "Wind_Gust_Speed",
     "陣風風速": "Wind_Gust_Speed",
+    "陣風_風速": "Wind_Gust_Speed",
     "風向": "Wind_Direction",
     "示性波高": "Wave_Height_Significant",
     "平均週期": "Wave_Mean_Period",
@@ -125,6 +147,9 @@ CSV_COLUMN_ALIASES = {
     "海面溫度": "Sea_Temperature",
     "流速": "Current_Speed",
     "流向": "Current_Direction",
+    "分層流速{深度:流速}": "Current_Speed_Layer",
+    "分層流向{深度:流向}": "Current_Direction_Layer",
+    "流速(節)": "Current_Speed_knot",
     "潮高": "Tide_Height",
 }
 
@@ -161,12 +186,17 @@ def load_single_file(file_path):
     df = None
     try:
         # 自動偵測編碼
-        with open(file_path, 'rb') as f:
-            raw_data = f.read(100000)
-            result = chardet.detect(raw_data)
-            detected_encoding = result['encoding']
+        detected_encoding = None
+        if chardet is not None:
+            with open(file_path, 'rb') as f:
+                raw_data = f.read(100000)
+                result = chardet.detect(raw_data)
+                detected_encoding = result.get('encoding')
 
-        encodings_to_try = list(dict.fromkeys([detected_encoding, 'utf-8', 'big5', 'cp950', 'gbk', 'latin-1']))
+        encodings_to_try = [
+            enc for enc in dict.fromkeys([detected_encoding, 'utf-8', 'big5', 'cp950', 'gbk', 'latin-1'])
+            if enc
+        ]
 
         for encoding in encodings_to_try:
             if encoding:
@@ -186,7 +216,7 @@ def load_single_file(file_path):
         for col in df.columns:
             if not col.lower().startswith('unnamed:'):
                 continue
-            parsed_col = pd.to_datetime(df[col], errors='coerce')
+            parsed_col = parse_datetime_values(df[col])
             valid_ratio = parsed_col.notna().sum() / len(parsed_col) if len(parsed_col) > 0 else 0
             if valid_ratio > 0.5:
                 unnamed_time_cols.append(col)
@@ -232,15 +262,15 @@ def load_single_file(file_path):
         if actual_time_col and actual_time_col != 'time':
             df.rename(columns={actual_time_col: 'time'}, inplace=True)
         
-        # 轉換數值型別
+        # 轉換數值型別，並將 -99/-999 等缺值哨兵與超出物理範圍的極值視為 NaN
         cols_to_convert = [col for col, info in PARAMETER_INFO.items() if info.get('type') in ['linear', 'circular']]
         for col in cols_to_convert:
             if col in df.columns:
-                df[col] = pd.to_numeric(df[col], errors='coerce')
+                df[col] = clean_numeric_series(df[col], param=col)
 
-        # 轉換時間型別
+        # 轉換時間型別（含時區正規化為本地時區天真的時間戳）
         if 'time' in df.columns:
-            df['time'] = pd.to_datetime(df['time'], errors='coerce')
+            df['time'] = parse_datetime_values(df['time'])
             df.dropna(subset=['time'], inplace=True)
             if df['time'].empty:
                 return None
@@ -298,7 +328,8 @@ def load_year_data(base_data_path, station_id_or_name, year):
         if combined_df['time'].isnull().all():
             return None # 如果所有時間值都無效，返回 None
         
-        combined_df = combined_df.sort_values(by='time').drop_duplicates(subset=['time'], keep='first')
+        # Later monthly files take precedence for overlapping timestamps.
+        combined_df = combined_df.drop_duplicates(subset=['time'], keep='last').sort_values(by='time', kind='stable')
     else:
         return None
 
@@ -324,13 +355,12 @@ def load_data_for_prediction_page(station_id_or_name, param_col, start_date, end
     combined_df = pd.concat(df_list)
     combined_df = combined_df[~combined_df.index.duplicated(keep='first')].sort_index()
 
-    # 時區處理：確保索引是時區天真的
-    if combined_df.index.tz is not None:
-        combined_df.index = combined_df.index.tz_localize(None)
-    
-    # 確保 start_date 和 end_date 也是時區天真的
-    start_dt = pd.to_datetime(start_date).tz_localize(None) if pd.to_datetime(start_date).tz is not None else pd.to_datetime(start_date)
-    end_dt = pd.to_datetime(end_date).tz_localize(None) if pd.to_datetime(end_date).tz is not None else pd.to_datetime(end_date)
+    # 時區處理：時區感知時間先轉換到本地時區，再移除時區資訊
+    combined_df.index = to_naive_local(combined_df.index)
+
+    # 確保 start_date 和 end_date 也是時區天真的本地時間
+    start_dt = to_naive_local(pd.to_datetime(start_date)).iloc[0]
+    end_dt = to_naive_local(pd.to_datetime(end_date)).iloc[0]
 
     combined_df = combined_df[
         (combined_df.index >= start_dt) &
@@ -347,65 +377,19 @@ def load_data_for_prediction_page(station_id_or_name, param_col, start_date, end
     return df_filtered
 
 def create_sequences(data, look_back):
-    X, y = [], []
-    if data.ndim == 1: data = data.reshape(-1, 1)
-    for i in range(len(data) - look_back):
-        X.append(data[i:(i + look_back), :])
-        y.append(data[i + look_back, 0])
-    return np.array(X), np.array(y)
+    return _core_create_sequences(data, look_back)
 
 def analyze_data_quality(df, relevant_params=None):
-    quality_metrics = {}
-    if df.empty: return quality_metrics
-
+    if df is None or df.empty:
+        return {}
     if relevant_params is None:
         relevant_params = [col for col, info in PARAMETER_INFO.items() if info.get('type') == 'linear']
-    
-    actual_params_to_check = [param for param in relevant_params if param in df.columns]
-
-    for param_col in actual_params_to_check:
-        total_records, missing_count = len(df), df[param_col].isnull().sum()
-        valid_count = total_records - missing_count
-        missing_percentage = (missing_count / total_records) * 100 if total_records > 0 else 0
-
-        if pd.api.types.is_numeric_dtype(df[param_col]):
-            series_clean = df[param_col].dropna()
-            Q1, Q3 = series_clean.quantile(0.25), series_clean.quantile(0.75)
-            IQR = Q3 - Q1
-            outlier_iqr_count = 0
-            if IQR > 1e-9:
-                lower, upper = Q1 - 1.5 * IQR, Q3 + 1.5 * IQR
-                outlier_iqr_count = series_clean[(series_clean < lower) | (series_clean > upper)].count()
-            
-            quality_metrics[param_col] = {
-                'total_records': total_records, 'valid_count': valid_count, 'missing_count': missing_count,
-                'missing_percentage': missing_percentage, 'zero_count': (df[param_col] == 0).sum(),
-                'negative_count': (df[param_col] < 0).sum(), 'outlier_iqr_count': outlier_iqr_count,
-                'is_numeric': True
-            }
-        else:
-            quality_metrics[param_col] = {'is_numeric': False}
-    return quality_metrics
+    return _core_analyze_data_quality(df, relevant_params)
 
 def prepare_windrose_data(df):
-    if df is None or df.empty or 'Wind_Speed' not in df.columns or 'Wind_Direction' not in df.columns: return None
-    df_wind = df[['Wind_Speed', 'Wind_Direction']].copy()
-    df_wind['Wind_Speed'] = pd.to_numeric(df_wind['Wind_Speed'], errors='coerce')
-    df_wind['Wind_Direction'] = pd.to_numeric(df_wind['Wind_Direction'], errors='coerce')
-    df_wind.dropna(inplace=True)
-    if df_wind.empty: return None
-
-    dir_bins = list(np.arange(-11.25, 370.0, 22.5))
-    dir_labels = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW']
-    speed_bins = [-1, 2, 4, 6, 8, 10, 12, np.inf]
-    speed_labels = ['0-2 m/s', '2-4 m/s', '4-6 m/s', '6-8 m/s', '8-10 m/s', '10-12 m/s', '>12 m/s']
-
-    direction_values = pd.Series((df_wind['Wind_Direction'] + 11.25) % 360, index=df_wind.index)
-    df_wind['direction_bin'] = pd.cut(direction_values, bins=dir_bins, labels=dir_labels, right=False)
-    df_wind['speed_bin'] = pd.cut(df_wind['Wind_Speed'], bins=speed_bins, labels=speed_labels, right=True)
-
-    windrose_df = df_wind.groupby(['direction_bin', 'speed_bin'], observed=False).size().reset_index(name='frequency')
-    windrose_df['percentage'] = (windrose_df['frequency'] / len(df_wind)) * 100
+    windrose_df = build_windrose_data(df)
+    if windrose_df is not None:
+        windrose_df['percentage'] = windrose_df['percentage'].round(6)
     return windrose_df
 
 def get_available_years(base_data_path_from_config, locations):
@@ -454,21 +438,19 @@ def batch_process_all_data(base_data_path_from_config, locations, years_to_analy
             if df_year is not None and not df_year.empty:
                 has_data_for_location = True
                 
-                # --- 第 1 個修改：將 'month' 欄位直接命名為 '月份' ---
-                df_year['月份'] = df_year['time'].dt.month
-                
-                # --- 第 2 個修改：使用 '月份' 進行分組 ---
-                monthly_results = df_year.groupby('月份').apply(
-                    lambda df_month: analyze_navigability(df_month, wave_thresh, wind_thresh),
-                    include_groups=False
-                ).reset_index(name='可航行時間比例(%)')
-                
-                monthly_results['地點'] = get_station_name_from_id(location)
-                monthly_results['年份'] = year
-                
-                # --- 現在這行可以正常運作，因為 '月份' 欄位存在 ---
-                monthly_results['年月'] = monthly_results.apply(lambda row: f"{row['年份']}-{int(row['月份']):02d}", axis=1)
-                all_results.append(monthly_results)
+                # --- 依月份分組計算可航行時間比例（不依賴 pandas groupby.apply 的版本差異）---
+                month_series = df_year['time'].dt.month
+                monthly_rows = []
+                for month, df_month in df_year.groupby(month_series, sort=True):
+                    monthly_rows.append({
+                        '月份': int(month),
+                        '可航行時間比例(%)': analyze_navigability(df_month, wave_thresh, wind_thresh),
+                        '地點': get_station_name_from_id(location),
+                        '年份': year,
+                        '年月': f"{year}-{int(month):02d}",
+                    })
+                if monthly_rows:
+                    all_results.append(pd.DataFrame(monthly_rows))
 
         if not has_data_for_location:
             missing_data_sources.append(location)
@@ -596,16 +578,7 @@ def get_station_name_from_id(station_id):
     return str(station)
 
 def analyze_navigability(df, wave_threshold, wind_threshold):
-    if df is None or df.empty or 'Wave_Height_Significant' not in df.columns or 'Wind_Speed' not in df.columns: return np.nan
-    
-    df_navi = df[['Wave_Height_Significant', 'Wind_Speed']].copy()
-    df_navi['Wave_Height_Significant'] = pd.to_numeric(df_navi['Wave_Height_Significant'], errors='coerce')
-    df_navi['Wind_Speed'] = pd.to_numeric(df_navi['Wind_Speed'], errors='coerce')
-    df_navi.dropna(inplace=True)
-    if df_navi.empty: return np.nan
-    
-    navigable_conditions = df_navi[(df_navi['Wave_Height_Significant'] < wave_threshold) & (df_navi['Wind_Speed'] < wind_threshold)]
-    return (len(navigable_conditions) / len(df_navi)) * 100
+    return evaluate_navigability(df, wave_threshold, wind_threshold)
 
 # --- 初始化 Session State，讓所有頁面能共享資料 ---
 def initialize_session_state():

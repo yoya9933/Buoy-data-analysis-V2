@@ -18,6 +18,18 @@ import joblib
 import hashlib
 
 from utils.helpers import get_station_name_from_id, initialize_session_state, load_data
+from utils.core import (
+    RISK_DANGER,
+    RISK_SAFE,
+    RISK_UNKNOWN,
+    RISK_WARNING,
+    analyze_data_quality as _core_analyze_data_quality,
+    create_sequences as _core_create_sequences,
+    evaluate_risk,
+    resolve_risk_thresholds,
+    safe_correlation,
+    split_train_validation,
+)
 
 pio.templates.default = "plotly_white"
 
@@ -38,67 +50,26 @@ except ImportError:
 
 # --- 新增：模型快取輔助函式 ---
 def analyze_data_quality(df, relevant_params):
-    report = {}
-    for param_col in relevant_params:
-        if param_col not in df.columns:
-            continue
-        
-        s = df[param_col]
-        total_records = len(s)
-        missing_count = s.isnull().sum()
-        valid_count = total_records - missing_count
-        
-        is_numeric = pd.api.types.is_numeric_dtype(s)
-        param_metrics = {
-            'total_records': total_records, 'valid_count': valid_count, 'missing_count': missing_count,
-            'missing_percentage': (missing_count / total_records * 100) if total_records > 0 else 0,
-            'is_numeric': is_numeric
-        }
+    return _core_analyze_data_quality(df, relevant_params)
 
-        if is_numeric and valid_count > 0:
-            param_metrics['zero_count'] = (s == 0).sum()
-            param_metrics['negative_count'] = (s < 0).sum()
-            Q1 = s.quantile(0.25)
-            Q3 = s.quantile(0.75)
-            IQR = Q3 - Q1
-            if IQR > 0:
-                lower_bound = Q1 - 1.5 * IQR
-                upper_bound = Q3 + 1.5 * IQR
-                param_metrics['outlier_iqr_count'] = ((s < lower_bound) | (s > upper_bound)).sum()
-            else:
-                param_metrics['outlier_iqr_count'] = 0
-        else:
-             param_metrics['zero_count'] = 0
-             param_metrics['negative_count'] = 0
-             param_metrics['outlier_iqr_count'] = 0
+def get_risk_thresholds_for_param(param_key):
+    """取得參數風險閾值，優先使用 config 的 RISK_THRESHOLDS，其次參數層級設定。"""
+    return resolve_risk_thresholds(
+        param_key,
+        st.session_state.get('risk_thresholds', {}) or {},
+        st.session_state.get('parameter_info', {}) or {},
+    )
 
-        report[param_col] = param_metrics
-    return report
 
 def assess_risk(value, param_key):
-    """根據預測值、參數名稱和設定檔，回傳風險等級"""
-    # 從 config 中讀取 risk_thresholds 區塊，如果找不到則回傳空字典
-    thresholds = st.session_state['risk_thresholds'].get(param_key, {})
-    
-    # 如果 config 中沒有設定此參數的閾值，則回傳"未知"
-    if not thresholds:
-        return "未知"
-    
-    # 讀取危險和警告等級，如果沒有設定，則設為無限大
-    danger_level = thresholds.get("danger", float('inf'))
-    warning_level = thresholds.get("warning", float('inf'))
+    """根據預測值、參數名稱和設定檔，回傳風險等級。"""
+    return evaluate_risk(value, get_risk_thresholds_for_param(param_key))
 
-    if value >= danger_level:
-        return "危險"
-    elif value >= warning_level:
-        return "警告"
-    else:
-        return "安全"
+
 def get_local_model_paths(parameters: dict):
     """根據參數字典生成唯一的模型、scaler和history路徑"""
     model_dir = "trained_models"
-    if not os.path.exists(model_dir):
-        os.makedirs(model_dir)
+    os.makedirs(model_dir, exist_ok=True)
         
     config_str = "".join([f"{k}:{v}" for k, v in sorted(parameters.items())])
     model_hash = hashlib.md5(config_str.encode()).hexdigest()
@@ -117,8 +88,8 @@ def save_local_model(model, scaler, history_data: dict, parameters: dict):
         model.save(model_path)
         joblib.dump(scaler, scaler_path)
         # 將 history 字典存成 json
-        with open(history_path, 'w') as f:
-            json.dump(history_data, f)
+        with open(history_path, 'w', encoding='utf-8') as f:
+            json.dump(history_data, f, ensure_ascii=False)
         st.toast(f"模型與訓練歷史已成功快取！")
     except Exception as e:
         st.warning(f"儲存模型快取時發生錯誤: {e}")
@@ -134,7 +105,7 @@ def load_local_model(parameters: dict):
             model = load_model(model_path)
             scaler = joblib.load(scaler_path)
             # 讀取 history json
-            with open(history_path, 'r') as f:
+            with open(history_path, 'r', encoding='utf-8') as f:
                 history_data = json.load(f)
             return model, scaler, history_data
         except Exception as e:
@@ -187,27 +158,29 @@ class AccuracyHistory(Callback):
     # 1. 將所有計算邏輯移到一個新函式中，並接收 model 作為參數
     def calculate_metrics(self, model):
         """手動計算並記錄一次準確率和相關係數"""
-        train_pred_scaled = model.predict(self.X_train)
-        train_actual_scaled = self.y_train.reshape(-1, 1)
-        train_pred_original = self.scaler.inverse_transform(train_pred_scaled)
-        train_actual_original = self.scaler.inverse_transform(train_actual_scaled)
-        train_correct_count = np.sum(np.abs(train_pred_original - train_actual_original) <= self.epsilon)
-        self.train_accuracies.append(train_correct_count / len(train_actual_original) if len(train_actual_original) > 0 else 0)
-        if len(train_actual_original) > 1 and len(train_pred_original.flatten()) > 1:
-            train_corr, _ = pearsonr(train_actual_original.flatten(), train_pred_original.flatten())
-            self.train_correlations.append(train_corr)
-        else: self.train_correlations.append(np.nan)
+        if len(self.X_train) > 0:
+            train_pred_scaled = model.predict(self.X_train, verbose=0)
+            train_actual_scaled = self.y_train.reshape(-1, 1)
+            train_pred_original = self.scaler.inverse_transform(train_pred_scaled)
+            train_actual_original = self.scaler.inverse_transform(train_actual_scaled)
+            train_correct_count = np.sum(np.abs(train_pred_original - train_actual_original) <= self.epsilon)
+            self.train_accuracies.append(float(train_correct_count / len(train_actual_original)))
+            self.train_correlations.append(safe_correlation(train_actual_original, train_pred_original))
+        else:
+            self.train_accuracies.append(0.0)
+            self.train_correlations.append(np.nan)
 
-        val_pred_scaled = model.predict(self.X_test)
-        val_actual_scaled = self.y_test.reshape(-1, 1)
-        val_pred_original = self.scaler.inverse_transform(val_pred_scaled)
-        val_actual_original = self.scaler.inverse_transform(val_actual_scaled)
-        val_correct_count = np.sum(np.abs(val_pred_original - val_actual_original) <= self.epsilon)
-        self.val_accuracies.append(val_correct_count / len(val_actual_original) if len(val_actual_original) > 0 else 0)
-        if len(val_actual_original) > 1 and len(val_pred_original.flatten()) > 1:
-            val_corr, _ = pearsonr(val_actual_original.flatten(), val_pred_original.flatten())
-            self.val_correlations.append(val_corr)
-        else: self.val_correlations.append(np.nan)
+        if len(self.X_test) > 0:
+            val_pred_scaled = model.predict(self.X_test, verbose=0)
+            val_actual_scaled = self.y_test.reshape(-1, 1)
+            val_pred_original = self.scaler.inverse_transform(val_pred_scaled)
+            val_actual_original = self.scaler.inverse_transform(val_actual_scaled)
+            val_correct_count = np.sum(np.abs(val_pred_original - val_actual_original) <= self.epsilon)
+            self.val_accuracies.append(float(val_correct_count / len(val_actual_original)))
+            self.val_correlations.append(safe_correlation(val_actual_original, val_pred_original))
+        else:
+            self.val_accuracies.append(0.0)
+            self.val_correlations.append(np.nan)
 
     # 2. 讓 on_epoch_end 在訓練時呼叫這個新函式
     def on_epoch_end(self, epoch, logs=None):
@@ -241,11 +214,7 @@ predictable_params_config_map = {
 }
 
 def create_sequences(data, look_back):
-    X, y = [], []
-    for i in range(len(data) - look_back):
-        X.append(data[i:(i + look_back), 0])
-        y.append(data[i + look_back, 0])
-    return np.array(X), np.array(y)
+    return _core_create_sequences(data, look_back)
 
 # --- 側邊欄：LSTM 預測設定控制項 ---
 st.sidebar.header("LSTM 預測設定")
@@ -298,7 +267,14 @@ if not available_predictable_params_display_to_col:
 selected_param_display = st.sidebar.selectbox("選擇預測參數:", list(available_predictable_params_display_to_col.keys()), key='pages_10_lstm_param_display', format_func=lambda x: x if x in available_predictable_params_display_to_col else "未知參數")
 selected_param_col = available_predictable_params_display_to_col[selected_param_display]
 
-param_unit = next((info.get("unit", "") for key, info in st.session_state.get('parameter_info', {}).items() if key == selected_param_col), "")
+param_unit = next(
+    (
+        info.get("unit", "")
+        for key, info in st.session_state.get('parameter_info', {}).items()
+        if key == selected_param_col or info.get("display_zh") == selected_param_display
+    ),
+    "",
+)
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("預測時間設定")
@@ -402,9 +378,11 @@ if st.sidebar.button("🌊 執行 LSTM 預測"):
         scaler = MinMaxScaler(feature_range=(0, 1))
         scaled_data = scaler.fit_transform(df_processed['y'].values.reshape(-1, 1))
         X, y = create_sequences(scaled_data, look_back)
-        train_size = int(len(X) * (1 - validation_split))
-        X_train, X_test = X[0:train_size,:], X[train_size:len(X),:]
-        y_train, y_test = y[0:train_size], y[train_size:len(y)]
+        try:
+            X_train, y_train, X_test, y_test = split_train_validation(X, y, validation_split)
+        except ValueError as split_error:
+            st.error(f"資料切分失敗：{split_error}。請增加訓練資料長度或調整驗證集比例。")
+            st.stop()
         X_train = np.reshape(X_train, (X_train.shape[0], X_train.shape[1], 1))
         X_test = np.reshape(X_test, (X_test.shape[0], X_test.shape[1], 1))
         
@@ -441,9 +419,11 @@ if st.sidebar.button("🌊 執行 LSTM 預測"):
         with st.spinner("STEP 2/3: 正在準備數據..."):
             scaled_data = scaler.transform(df_processed['y'].values.reshape(-1, 1))
             X, y = create_sequences(scaled_data, look_back)
-            train_size = int(len(X) * (1 - validation_split))
-            X_train, X_test = X[0:train_size,:], X[train_size:len(X),:]
-            y_train, y_test = y[0:train_size], y[train_size:len(y)]
+            try:
+                X_train, y_train, X_test, y_test = split_train_validation(X, y, validation_split)
+            except ValueError as split_error:
+                st.error(f"資料切分失敗：{split_error}。請增加訓練資料長度或調整驗證集比例。")
+                st.stop()
             X_train = np.reshape(X_train, (X_train.shape[0], X_train.shape[1], 1))
             X_test = np.reshape(X_test, (X_test.shape[0], X_test.shape[1], 1))
             accuracy_history_callback = AccuracyHistory(X_train, y_train, X_test, y_test, scaler, epsilon_value, look_back)
@@ -565,26 +545,21 @@ if st.sidebar.button("🌊 執行 LSTM 預測"):
         st.subheader("📈 預測結果視覺化")
         
         # 1. 先準備好所有繪圖需要的 DataFrame
-        last_sequence = scaled_data[-look_back:]
+        last_sequence = np.asarray(scaled_data[-look_back:], dtype=float).reshape(-1)
         future_predictions = []
         for _ in range(forecast_period_value):
-            next_pred = model.predict(last_sequence.reshape(1, look_back, 1))[0, 0]
+            next_pred = model.predict(last_sequence.reshape(1, look_back, 1), verbose=0)[0, 0]
             future_predictions.append(next_pred)
-            last_sequence = np.append(last_sequence[1:], [[next_pred]], axis=0)
+            last_sequence = np.concatenate([last_sequence[1:], np.array([next_pred], dtype=float)])
         future_predictions = scaler.inverse_transform(np.array(future_predictions).reshape(-1, 1))
         last_known_date = df_processed['ds'].max()
-        
-        if selected_freq_pandas in ['ME', 'YE']:
-            future_start_date = last_known_date
-        else:
-            freq_offsets = {
-                'h': pd.Timedelta(hours=1),
-                'D': pd.Timedelta(days=1),
-                'W': pd.Timedelta(weeks=1),
-            }
-            future_start_date = last_known_date + freq_offsets[selected_freq_pandas]
 
-        future_dates = pd.date_range(start=future_start_date, periods=forecast_period_value, freq=selected_freq_pandas)
+        # 未來時間嚴格接續在最後一筆已知資料之後（月/年頻率也不重複最後一個時間點）
+        future_dates = pd.date_range(
+            start=last_known_date,
+            periods=forecast_period_value + 1,
+            freq=selected_freq_pandas,
+        )[1:]
         forecast_df = pd.DataFrame({'ds': future_dates, 'yhat': future_predictions.flatten()})
 
         train_dates = df_processed['ds'][look_back : look_back + len(train_predict)].reset_index(drop=True)
@@ -621,15 +596,15 @@ if st.sidebar.button("🌊 執行 LSTM 預測"):
         # <<< 修正順序：第二步，用這個 key 產生說明文字 >>>
         explanation_text = "此評估基於 `config.json` 中設定的風險閾值。"
         if param_key_in_config:
-            thresholds = st.session_state.get('parameter_info', {}).get(param_key_in_config, {}).get("risk_thresholds", {})
+            thresholds = get_risk_thresholds_for_param(param_key_in_config)
             if thresholds:
                 warning_level = thresholds.get("warning")
                 danger_level = thresholds.get("danger")
                 explanation_parts = []
                 if warning_level is not None:
-                    explanation_parts.append(f"**警告**等級 > {warning_level} {param_unit}")
+                    explanation_parts.append(f"**警告**等級 ≥ {warning_level} {param_unit}")
                 if danger_level is not None:
-                    explanation_parts.append(f"**危險**等級 > {danger_level} {param_unit}")
+                    explanation_parts.append(f"**危險**等級 ≥ {danger_level} {param_unit}")
                 if explanation_parts:
                     explanation_text = f"此評估根據為 **{selected_param_display}** 設定的風險閾值：{'，'.join(explanation_parts)}。當所有預測值均低於「警告」標準時，評估結果為安全。"
         
@@ -643,11 +618,14 @@ if st.sidebar.button("🌊 執行 LSTM 預測"):
         else:
             forecast_df['risk_level'] = "未知"
 
-        # 顯示總體風險結論
-        if "危險" in forecast_df['risk_level'].unique():
+        # 顯示總體風險結論（未知風險不可視為安全）
+        forecast_levels = set(forecast_df['risk_level'].dropna().unique())
+        if RISK_DANGER in forecast_levels:
             st.error(f"**綜合評估：未來 {forecast_period_value} {selected_prediction_freq_display.split(' ')[0]} 內存在「危險」等級風險！**")
-        elif "警告" in forecast_df['risk_level'].unique():
+        elif RISK_WARNING in forecast_levels:
             st.warning(f"**綜合評估：未來 {forecast_period_value} {selected_prediction_freq_display.split(' ')[0]} 內存在「警告」等級風險。**")
+        elif RISK_UNKNOWN in forecast_levels or RISK_SAFE not in forecast_levels:
+            st.warning(f"**綜合評估：未來 {forecast_period_value} {selected_prediction_freq_display.split(' ')[0]} 內部分或全部預測值無法判定風險等級，請檢查閾值設定與預測值。**")
         else:
             st.success(f"**綜合評估：未來 {forecast_period_value} {selected_prediction_freq_display.split(' ')[0]} 內預測均在安全範圍內。**")
 
@@ -696,7 +674,7 @@ if st.sidebar.button("🌊 執行 LSTM 預測"):
             
         with col3:
         # <<< 簡化並修正判斷邏輯 >>>
-            actual_epochs_text = f"(實際執行: {len(history_data['loss'])})" if history_data else "(從快取載入)"
+            actual_epochs_text = f"(實際執行: {len(history_data.get('loss', []))})" if history_data else "(從快取載入)"
 
             report_content = f"""
     # LSTM 時間序列預測報告
