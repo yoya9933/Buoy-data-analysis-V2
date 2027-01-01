@@ -129,6 +129,72 @@ class DatasetTests(unittest.TestCase):
             self.assertAlmostEqual(frame["Wave_Height_Significant"].iloc[1], 1.5)
             self.assertAlmostEqual(frame["Wind_Speed"].iloc[1], 5.0)
 
+    def test_load_multistation_csv_filters_or_auto_selects_before_dedup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "multistation.csv")
+            with open(path, "w", encoding="utf-8", newline="") as handle:
+                handle.write("StationID,time,Wave_Height_Significant,Wind_Speed\n")
+                handle.write("A,2024-01-01 00:00:00,1.0,5.0\n")
+                handle.write("B,2024-01-01 00:00:00,9.0,9.0\n")
+                handle.write("B,2024-01-01 01:00:00,2.0,6.0\n")
+                handle.write("A,2024-01-01 01:00:00,1.2,5.2\n")
+                handle.write("B,2024-01-01 02:00:00,3.0,7.0\n")
+                handle.write("B,2024-01-01 02:00:00,3.5,7.5\n")
+                handle.write("A,2024-01-01 03:00:00,1.3,5.3\n")
+
+            auto = benchmark.load_observations_csv(path)
+            self.assertEqual(auto.attrs["station"]["id"], "B")
+            self.assertEqual(auto.attrs["station"]["selection"], "auto")
+            self.assertEqual(auto.attrs["station"]["station_count"], 2)
+            self.assertEqual(len(auto), 3)
+            self.assertEqual(
+                auto["Wave_Height_Significant"].tolist(),
+                [9.0, 2.0, 3.5],
+            )
+
+            explicit = benchmark.load_observations_csv(path, station="A")
+            self.assertEqual(explicit.attrs["station"]["id"], "A")
+            self.assertEqual(explicit.attrs["station"]["selection"], "explicit")
+            self.assertEqual(len(explicit), 3)
+            self.assertEqual(
+                explicit["Wave_Height_Significant"].tolist(),
+                [1.0, 1.2, 1.3],
+            )
+            with self.assertRaises(ValueError):
+                benchmark.load_observations_csv(path, station="Z")
+
+            results = benchmark.run_benchmark(
+                frame=auto,
+                targets=["Wave_Height_Significant"],
+                horizons=[1],
+                models=["persistence"],
+                thresholds_map=benchmark.DEFAULT_RISK_THRESHOLDS,
+                model_params={"persistence": {}},
+                source_description="CSV:multistation.csv",
+            )
+            self.assertEqual(results["metadata"]["station"]["id"], "B")
+            report = benchmark.build_markdown_report(results)
+            self.assertIn("測站：B", report)
+            self.assertIn("2 個測站", report)
+            self.assertIn("自動選取", report)
+
+    def test_load_csv_cleans_all_requested_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "custom_targets.csv")
+            with open(path, "w", encoding="utf-8", newline="") as handle:
+                handle.write("time,Air_Pressure,Sea_Temperature\n")
+                handle.write("2024-01-01 00:00:00,1010.5,25.0\n")
+                handle.write("2024-01-01 01:00:00,,26.5\n")
+                handle.write("2024-01-01 02:00:00,1011.0, \n")
+            frame = benchmark.load_observations_csv(
+                path,
+                targets=("Air_Pressure", "Sea_Temperature"),
+            )
+            self.assertAlmostEqual(frame["Air_Pressure"].iloc[0], 1010.5)
+            self.assertTrue(pd.isna(frame["Air_Pressure"].iloc[1]))
+            self.assertAlmostEqual(frame["Sea_Temperature"].iloc[1], 26.5)
+            self.assertTrue(pd.isna(frame["Sea_Temperature"].iloc[2]))
+
     def test_load_csv_missing_time_header_raises(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "bad.csv")
@@ -240,6 +306,38 @@ class CliTests(unittest.TestCase):
             self.assertEqual(results["metadata"]["rows"], 48)
             self.assertEqual(results["metadata"]["targets"], ["Wave_Height_Significant"])
             self.assertEqual(len(results["metrics"]), 1 * 2 * 4)
+
+    def test_cli_station_selection_and_custom_target_cleaning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, "multistation.csv")
+            rows = ["StationID,time,Air_Pressure"]
+            for hour in range(48):
+                station = "A" if hour % 2 == 0 else "B"
+                pressure = "" if hour == 0 else f"{1010.0 + 0.1 * hour:.3f}"
+                rows.append(f"{station},2024-01-{1 + hour // 24:02d} {hour % 24:02d}:00:00,{pressure}")
+            with open(csv_path, "w", encoding="utf-8") as handle:
+                handle.write("\n".join(rows) + "\n")
+            output = os.path.join(tmp, "station_output")
+            self._run(
+                "--csv", csv_path,
+                "--station", "A",
+                "--targets", "Air_Pressure",
+                "--horizons", "1",
+                "--walk-forward",
+                "--walk-forward-splits", "2",
+                "--bootstrap-samples", "10",
+                "--output", output,
+            )
+            results = json.loads(
+                Path(output, "backtest_results.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(results["metadata"]["station"]["id"], "A")
+            self.assertEqual(results["metadata"]["station"]["selection"], "explicit")
+            self.assertEqual(results["metadata"]["rows"], 24)
+            self.assertEqual(results["metadata"]["targets"], ["Air_Pressure"])
+            report = Path(output, "backtest_report.md").read_text(encoding="utf-8")
+            self.assertIn("測站：A", report)
+            self.assertIn("由 --station 指定", report)
 
     def test_cli_rejects_unknown_model(self):
         result = subprocess.run(

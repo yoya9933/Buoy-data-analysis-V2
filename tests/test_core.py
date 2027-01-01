@@ -124,6 +124,23 @@ class TimeParsingTests(unittest.TestCase):
         index = to_naive_local(pd.DatetimeIndex(["2024-01-01 00:00:00+08:00"]))
         self.assertEqual(index[0], pd.Timestamp("2024-01-01 00:00:00"))
 
+    def test_mixed_naive_and_aware_keep_local_wall_time(self):
+        parsed = parse_datetime_values(
+            pd.Series([
+                "2025-01-01 00:00:00",
+                "2025-01-01T01:00:00+08:00",
+                "2024-12-31T16:00:00Z",
+                "2025/01/01T02:00:00+08:00",
+                "not-a-date",
+            ])
+        )
+        self.assertIsNone(parsed.dt.tz)
+        self.assertEqual(parsed.iloc[0], pd.Timestamp("2025-01-01 00:00:00"))
+        self.assertEqual(parsed.iloc[1], pd.Timestamp("2025-01-01 01:00:00"))
+        self.assertEqual(parsed.iloc[2], pd.Timestamp("2025-01-01 00:00:00"))
+        self.assertEqual(parsed.iloc[3], pd.Timestamp("2025-01-01 02:00:00"))
+        self.assertTrue(pd.isna(parsed.iloc[4]))
+
     def test_invalid_dates_become_nat(self):
         parsed = parse_datetime_values(["not-a-date", "2024-01-01"])
         self.assertTrue(pd.isna(parsed.iloc[0]))

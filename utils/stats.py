@@ -245,7 +245,7 @@ def diebold_mariano_test(
     resolved_lag = min(resolved_lag, n - 1)
     long_run_variance = newey_west_long_run_variance(differences, resolved_lag)
     scale = float(np.mean(differences ** 2))
-    tolerance = 1e-12 * max(1.0, scale)
+    tolerance = 1e-12 * scale if math.isfinite(scale) else 0.0
     if not math.isfinite(long_run_variance) or long_run_variance <= tolerance:
         return {
             "loss": loss_key,

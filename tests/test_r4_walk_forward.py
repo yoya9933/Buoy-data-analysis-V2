@@ -255,6 +255,23 @@ class DieboldMarianoTests(unittest.TestCase):
         self.assertTrue(all_nan["degenerate"])
         self.assertEqual(all_nan["count"], 0)
 
+    def test_dm_small_scale_differences_are_not_degenerate(self):
+        actual = np.zeros(20)
+        phase = np.arange(20, dtype=float)
+        forecast_a = 0.001 + 1e-4 * np.sin(phase)
+        forecast_b = 0.001 + 1e-4 * np.cos(phase)
+        result = diebold_mariano_test(
+            forecast_a,
+            forecast_b,
+            actual,
+            loss="squared",
+            hac_lag=0,
+        )
+        self.assertFalse(result["degenerate"])
+        self.assertIsNotNone(result["statistic"])
+        self.assertTrue(math.isfinite(result["statistic"]))
+        self.assertLess(result["long_run_variance"], 1e-12)
+
     def test_dm_hac_variance_and_validation(self):
         autocorrelated = np.array([1.0, 1.0, -1.0, -1.0] * 20)
         lag0 = newey_west_long_run_variance(autocorrelated, lag=0)

@@ -102,10 +102,41 @@ def parse_datetime_values(values, errors: str = "coerce") -> pd.Series:
     if series.empty:
         return pd.Series(pd.to_datetime(series, errors=errors))
 
+    non_empty = series.notna()
+    if series.dtype == object or pd.api.types.is_string_dtype(series):
+        non_empty = non_empty & series.astype(str).str.strip().ne("")
+
     def _parse_mixed():
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
             return pd.to_datetime(series, errors=errors, format="mixed")
+
+    def _parse_local_components():
+        timestamps = []
+        for value in series:
+            if pd.isna(value) or (isinstance(value, str) and not value.strip()):
+                timestamps.append(pd.NaT)
+                continue
+            try:
+                timestamp = pd.Timestamp(value)
+            except (ValueError, TypeError):
+                if errors == "raise":
+                    raise
+                timestamp = pd.NaT
+            if pd.isna(timestamp):
+                timestamps.append(pd.NaT)
+            elif timestamp.tzinfo is not None:
+                timestamps.append(timestamp.tz_convert(LOCAL_TIMEZONE))
+            else:
+                timestamps.append(timestamp.tz_localize(LOCAL_TIMEZONE))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            parsed_local = pd.Series(pd.to_datetime(timestamps), index=series.index)
+        if isinstance(parsed_local.dtype, pd.DatetimeTZDtype):
+            parsed_local = (
+                parsed_local.dt.tz_convert(LOCAL_TIMEZONE).dt.tz_localize(None)
+            )
+        return parsed_local
 
     try:
         with warnings.catch_warnings():
@@ -115,24 +146,20 @@ def parse_datetime_values(values, errors: str = "coerce") -> pd.Series:
         try:
             parsed = _parse_mixed()
         except (ValueError, TypeError):
-            parsed = pd.to_datetime(series, errors=errors, utc=True)
-    else:
-        non_empty = series.notna()
-        if series.dtype == object or pd.api.types.is_string_dtype(series):
-            non_empty = non_empty & series.astype(str).str.strip().ne("")
+            return _parse_local_components()
+
+    if (non_empty & parsed.isna()).any():
+        try:
+            parsed = _parse_mixed()
+        except (ValueError, TypeError):
+            return _parse_local_components()
         if (non_empty & parsed.isna()).any():
-            try:
-                parsed = _parse_mixed()
-            except (ValueError, TypeError):
-                pass
+            return _parse_local_components()
+
     if isinstance(parsed.dtype, pd.DatetimeTZDtype):
-        parsed = parsed.dt.tz_convert(LOCAL_TIMEZONE).dt.tz_localize(None)
-    elif not pd.api.types.is_datetime64_any_dtype(parsed):
-        # Mixed formats/offsets can yield an object series; normalise via UTC first.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            utc_values = pd.to_datetime(series, errors=errors, utc=True)
-        parsed = utc_values.dt.tz_convert(LOCAL_TIMEZONE).dt.tz_localize(None)
+        return parsed.dt.tz_convert(LOCAL_TIMEZONE).dt.tz_localize(None)
+    if not pd.api.types.is_datetime64_any_dtype(parsed):
+        return _parse_local_components()
     return parsed
 
 

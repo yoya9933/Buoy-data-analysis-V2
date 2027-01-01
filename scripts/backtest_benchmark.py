@@ -116,7 +116,11 @@ def _is_time_header(cells: Sequence) -> bool:
     return False
 
 
-def load_observations_csv(csv_path) -> pd.DataFrame:
+def load_observations_csv(
+    csv_path,
+    station: Optional[str] = None,
+    targets: Optional[Sequence[str]] = None,
+) -> pd.DataFrame:
     """Load time series CSV, understanding both single and three-line headers."""
     path = Path(csv_path)
     if not path.exists():
@@ -145,14 +149,61 @@ def load_observations_csv(csv_path) -> pd.DataFrame:
     if frame.empty:
         raise ValueError("CSV 沒有可解析的時間資料")
 
-    for column in DEFAULT_TARGETS:
-        if column in frame.columns:
+    station_column = "StationID" if "StationID" in frame.columns else None
+    if station_column is None:
+        station_column = next(
+            (
+                column for column in frame.columns
+                if str(column).strip().lower() in ("stationid", "station_id")
+            ),
+            None,
+        )
+    station_info = None
+    if station_column is not None:
+        station_ids = frame[station_column].astype(str).str.strip()
+        has_station = station_ids.ne("")
+        if station is not None:
+            requested = str(station).strip()
+            available = sorted(set(station_ids[has_station]))
+            if not requested or requested not in available:
+                available_text = ", ".join(available) if available else "（無）"
+                raise ValueError(
+                    f"找不到測站 {requested or '（空白）'}；可用測站：{available_text}"
+                )
+            frame = frame.loc[has_station & station_ids.eq(requested)].copy()
+            station_info = {
+                "id": requested,
+                "selection": "explicit",
+                "station_count": len(available),
+            }
+        elif has_station.any():
+            valid_ids = station_ids[has_station]
+            counts = valid_ids.value_counts()
+            max_count = int(counts.max())
+            selected = sorted(
+                str(station_id)
+                for station_id, count in counts.items()
+                if int(count) == max_count
+            )[0]
+            frame = frame.loc[has_station & station_ids.eq(selected)].copy()
+            station_info = {
+                "id": selected,
+                "selection": "auto" if int(counts.size) > 1 else "single",
+                "station_count": int(counts.size),
+            }
+
+    target_columns = list(dict.fromkeys(targets if targets is not None else DEFAULT_TARGETS))
+    for column in target_columns:
+        if column in frame.columns and column not in ("time", station_column):
             frame[column] = clean_numeric_series(frame[column], param=column)
 
     frame = frame.sort_values("time", kind="stable").drop_duplicates(
         subset=["time"], keep="last"
     )
-    return frame.reset_index(drop=True)
+    frame = frame.reset_index(drop=True)
+    if station_info is not None:
+        frame.attrs["station"] = station_info
+    return frame
 
 
 def generate_benchmark_demo_data(
@@ -747,6 +798,9 @@ def run_walk_forward_benchmark(
         "leakage_check_passed": True,
         "splits_by_horizon": splits_metadata,
     }
+    station_info = frame.attrs.get("station")
+    if isinstance(station_info, dict):
+        metadata["station"] = dict(station_info)
     return _json_safe({"metadata": metadata, "results": results_rows})
 
 
@@ -827,6 +881,9 @@ def run_benchmark(
             "extreme_event_definition": "actual risk is warning_or_danger",
         },
     }
+    station_info = frame.attrs.get("station")
+    if isinstance(station_info, dict):
+        metadata["station"] = dict(station_info)
     return _json_safe({"metadata": metadata, "metrics": metrics_rows})
 
 
@@ -1043,11 +1100,29 @@ def build_markdown_report(results: Dict) -> str:
         "",
         "## 資料與實驗設定",
         f"- 資料來源：{metadata['source']}",
+    ]
+    station_info = metadata.get("station")
+    if isinstance(station_info, dict) and station_info.get("id") is not None:
+        station_id = station_info.get("id")
+        station_count = station_info.get("station_count", 1)
+        selection = station_info.get("selection")
+        if selection == "explicit":
+            lines.append(
+                f"- 測站：{station_id}（由 --station 指定；資料共 {station_count} 個測站）"
+            )
+        elif selection == "auto":
+            lines.append(
+                f"- 測站：{station_id}（資料共 {station_count} 個測站，"
+                "依有效資料筆數最多自動選取；同筆數依測站編號排序）"
+            )
+        else:
+            lines.append(f"- 測站：{station_id}")
+    lines.extend([
         f"- 資料筆數：{metadata['rows']} 筆（{metadata['start_time']} 至 {metadata['end_time']}）",
         f"- 評測目標：{', '.join(TARGET_DISPLAY.get(t, t) for t in metadata['targets'])}",
         f"- 預測步長：{', '.join(str(h) + 'h' for h in metadata['horizons_hours'])}",
         f"- 基線模型：{', '.join(MODEL_DISPLAY.get(m, m) for m in metadata['models'])}",
-    ]
+    ])
     params = metadata.get("model_params", {})
     if params:
         lines.append(
@@ -1302,6 +1377,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--csv", dest="csv_path", default=None, help="真實觀測 CSV 路徑")
     parser.add_argument(
+        "--station",
+        default=None,
+        help="多測站 CSV 中要篩選的測站編號；未指定時自動選取有效資料筆數最多的測站",
+    )
+    parser.add_argument(
         "--targets",
         default=",".join(DEFAULT_TARGETS),
         help="逗號分隔目標欄位（預設：Wave_Height_Significant,Wind_Speed）",
@@ -1407,6 +1487,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--bootstrap-block-length 必須為正整數")
     if not 0.0 < args.confidence < 1.0:
         parser.error("--confidence 必須介於 (0, 1)")
+    if args.station is not None and not args.csv_path:
+        parser.error("--station 僅能與 --csv 一起使用")
 
     thresholds_map = load_thresholds_config(args.config_path)
     model_params = {
@@ -1417,7 +1499,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     }
 
     if args.csv_path:
-        frame = load_observations_csv(args.csv_path)
+        try:
+            frame = load_observations_csv(
+                args.csv_path,
+                station=args.station,
+                targets=targets,
+            )
+        except ValueError as error:
+            parser.error(str(error))
         source_description = f"CSV:{Path(args.csv_path).name}"
     else:
         frame = generate_benchmark_demo_data(
