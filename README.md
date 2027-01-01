@@ -214,6 +214,37 @@ python -m unittest discover -s tests -v
 
 ---
 
+## 🔬 Walk-Forward 滾動驗證與統計顯著性（R4）
+
+R4 以純 numpy／pandas 補強論文級時序驗證與統計檢定，全程離線可重現：
+
+- **無資料洩漏 Walk-Forward 切分（`utils/core.py::generate_walk_forward_splits`）**：
+  - 支援 `expanding`（訓練視窗自索引 0 擴張）與 `rolling`（固定 `train_window`）兩種模式。
+  - 明確 `gap`／`embargo` 間隔（別名 `embargo`，兩者並用取較大值），確保 `train_end <= test_start - gap`、訓練／驗證索引不重疊，且訓練結束嚴格早於驗證開始；多步預測時可將 `gap` 設為預測步長以避免訓練標籤與驗證目標重疊。
+- **區塊自助法與 Diebold-Mariano 檢定（`utils/stats.py`）**：
+  - `block_bootstrap_ci`／`block_bootstrap_metric_ci`：移動區塊自助法（Moving Block Bootstrap）估算 MAE／RMSE 的 95% 信賴區間，固定 `seed` 可位元級重現。
+  - `diebold_mariano_test`：比較兩個預測模型損失差異，支援平方誤差（`squared`）與絕對誤差（`absolute`），採 Newey-West（Bartlett 核）HAC 長期變異數；當損失差為常數或全零（例如同一模型互比）時標記 `degenerate` 並回傳 `None` 統計量與 p-value，避免除以零。
+  - `newey_west_long_run_variance`：可獨立呼叫的 HAC 長期變異數估計。
+- **回測腳本整合（`scripts/backtest_benchmark.py --walk-forward`）**：
+  - 新增 `--walk-forward-mode {expanding,rolling}`、`--walk-forward-splits`、`--walk-forward-gap`、`--walk-forward-window`、`--bootstrap-samples`、`--bootstrap-block-length`、`--bootstrap-seed`、`--confidence`。
+  - 每個 fold 的實際 embargo 為 `base_gap + horizon_hours`，輸出各 fold 切分區間與誤差、Pooled 誤差、Fold 均值 ± 標準差、95% 區塊自助法 CI，以及相對 Persistence 的 DM 統計量／p-value（JSON 與繁體中文 Markdown 報告均為確定性輸出）。
+
+```bash
+# 無資料洩漏 Walk-Forward 回測（504 小時示範資料，輸出 JSON + Markdown）
+python scripts/backtest_benchmark.py --hours 504 --walk-forward --output backtest_output
+
+# 使用 rolling 視窗與自訂 bootstrap 種子
+python scripts/backtest_benchmark.py --hours 504 --walk-forward \
+  --walk-forward-mode rolling --walk-forward-window 120 \
+  --bootstrap-samples 1000 --bootstrap-block-length 24 --bootstrap-seed 2026 \
+  --output backtest_output
+
+# 執行全部離線單元與端對端回歸測試（含 R4 Walk-Forward／Bootstrap／DM 測試）
+python -m unittest discover -s tests -v
+```
+
+---
+
 ## 🗺️ 模型驗證說明與後續發展方向
 
 目前頁面採前段訓練、後段驗證搭配 `val_loss` EarlyStopping，並以遞迴方式產出多步遠期預測。後續規劃演進項目：

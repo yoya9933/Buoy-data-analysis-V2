@@ -6,7 +6,7 @@ logic can be unit-tested without Streamlit or optional plotting libraries.
 
 import math
 import warnings
-from typing import Dict, Iterable, Optional, Sequence
+from typing import Dict, Iterable, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -693,6 +693,176 @@ def split_train_validation(X, y, validation_split: float = 0.1):
     train_size = int(len(X) * (1.0 - validation_split))
     train_size = max(1, min(train_size, len(X) - 1))
     return X[:train_size], y[:train_size], X[train_size:], y[train_size:]
+
+
+def generate_walk_forward_splits(
+    n_samples: int,
+    n_splits: int = 5,
+    test_size: Optional[int] = None,
+    min_train_size: Optional[int] = None,
+    gap: int = 0,
+    mode: str = "expanding",
+    train_window: Optional[int] = None,
+    embargo: Optional[int] = None,
+) -> List[Dict]:
+    """Generate leakage-free walk-forward train/test index splits.
+
+    Parameters
+    ----------
+    n_samples : int
+        Number of ordered samples (forecast origins or observations).
+    n_splits : int
+        Number of sequential validation folds anchored at the end of the data.
+    test_size : int, optional
+        Size of each validation fold. Defaults to ``n_samples // (n_splits + 1)``.
+    min_train_size : int, optional
+        Minimum number of samples required in every training window (default 1).
+        In rolling mode, when ``train_window`` is omitted and ``min_train_size``
+        is supplied, it is also used as the fixed rolling training window size.
+    gap : int, optional
+        Embargo size (number of samples) between the end of training and the
+        start of validation. For multi-step forecasts, set ``gap`` to at least
+        the forecast horizon so that the latest training label cannot overlap
+        the validation period.
+    mode : {"expanding", "rolling"}
+        Expanding windows always start at index 0; rolling windows keep a fixed
+        ``train_window`` length.
+    train_window : int, optional
+        Fixed training window length for rolling mode. Defaults to the first
+        fold's training length (or ``min_train_size`` when explicitly given).
+    embargo : int, optional
+        Alias for ``gap``. When both are supplied, the larger value is used.
+
+    Returns
+    -------
+    list of dict
+        Each fold contains ``fold``, ``mode``, ``gap``, ``train_start``,
+        ``train_end`` (exclusive), ``test_start``, ``test_end`` (exclusive),
+        ``train_size``, ``test_size``, ``train_indices`` and ``test_indices``.
+        Every fold guarantees ``train_end <= test_start - gap`` and disjoint
+        train/test indices with training strictly earlier than validation.
+    """
+    try:
+        n_samples = int(n_samples)
+    except (TypeError, ValueError):
+        raise ValueError("n_samples must be an integer")
+    if n_samples < 2:
+        raise ValueError("n_samples must be at least 2")
+    try:
+        n_splits = int(n_splits)
+    except (TypeError, ValueError):
+        raise ValueError("n_splits must be an integer")
+    if n_splits < 1:
+        raise ValueError("n_splits must be a positive integer")
+    try:
+        gap = int(gap)
+    except (TypeError, ValueError):
+        raise ValueError("gap must be a non-negative integer")
+    if gap < 0:
+        raise ValueError("gap must be a non-negative integer")
+    if embargo is not None:
+        try:
+            embargo_value = int(embargo)
+        except (TypeError, ValueError):
+            raise ValueError("embargo must be a non-negative integer")
+        if embargo_value < 0:
+            raise ValueError("embargo must be a non-negative integer")
+        gap = max(gap, embargo_value)
+    normalized_mode = str(mode).strip().lower()
+    if normalized_mode not in ("expanding", "rolling"):
+        raise ValueError("mode must be 'expanding' or 'rolling'")
+
+    if test_size is None:
+        test_size = n_samples // (n_splits + 1)
+    else:
+        try:
+            test_size = int(test_size)
+        except (TypeError, ValueError):
+            raise ValueError("test_size must be a positive integer")
+    if test_size < 1:
+        raise ValueError("test_size must be a positive integer")
+
+    if min_train_size is None:
+        min_train = 1
+        min_train_explicit = False
+    else:
+        try:
+            min_train = int(min_train_size)
+        except (TypeError, ValueError):
+            raise ValueError("min_train_size must be a positive integer")
+        if min_train < 1:
+            raise ValueError("min_train_size must be a positive integer")
+        min_train_explicit = True
+
+    first_test_start = n_samples - n_splits * test_size
+    first_train_end = first_test_start - gap
+    if first_train_end < min_train:
+        raise ValueError(
+            "Not enough samples for walk-forward splits: need at least "
+            f"min_train_size({min_train}) + gap({gap}) + n_splits({n_splits})"
+            f" * test_size({test_size}) = "
+            f"{min_train + gap + n_splits * test_size}, got {n_samples}"
+        )
+
+    window = None
+    if normalized_mode == "rolling":
+        if train_window is None:
+            window = min_train if min_train_explicit else first_train_end
+        else:
+            try:
+                window = int(train_window)
+            except (TypeError, ValueError):
+                raise ValueError("train_window must be a positive integer")
+        if window < 1:
+            raise ValueError("train_window must be a positive integer")
+        if window < min_train:
+            raise ValueError("train_window must be at least min_train_size")
+        if first_train_end < window:
+            raise ValueError(
+                f"train_window({window}) exceeds the first fold training size "
+                f"({first_train_end})"
+            )
+
+    folds: List[Dict] = []
+    for fold_index in range(n_splits):
+        test_end = n_samples - (n_splits - 1 - fold_index) * test_size
+        test_start = test_end - test_size
+        train_end = test_start - gap
+        if train_end < min_train:
+            raise ValueError(
+                f"Fold {fold_index} has insufficient training samples "
+                f"({train_end} < {min_train})"
+            )
+        if normalized_mode == "expanding":
+            train_start = 0
+        else:
+            train_start = train_end - window
+            if train_start < 0:
+                raise ValueError(
+                    f"Fold {fold_index} rolling window starts before index 0"
+                )
+        train_indices = np.arange(train_start, train_end, dtype=int)
+        test_indices = np.arange(test_start, test_end, dtype=int)
+        if len(train_indices) == 0 or len(test_indices) == 0:
+            raise ValueError(f"Fold {fold_index} produced an empty split")
+        if train_end > test_start - gap:
+            raise RuntimeError("walk-forward split violates embargo constraint")
+        if np.intersect1d(train_indices, test_indices).size:
+            raise RuntimeError("walk-forward split has overlapping indices")
+        folds.append({
+            "fold": int(fold_index),
+            "mode": normalized_mode,
+            "gap": int(gap),
+            "train_start": int(train_start),
+            "train_end": int(train_end),
+            "test_start": int(test_start),
+            "test_end": int(test_end),
+            "train_size": int(len(train_indices)),
+            "test_size": int(len(test_indices)),
+            "train_indices": train_indices,
+            "test_indices": test_indices,
+        })
+    return folds
 
 
 def safe_correlation(actual, predicted) -> float:

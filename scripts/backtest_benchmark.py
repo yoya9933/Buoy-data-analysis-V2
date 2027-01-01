@@ -36,7 +36,12 @@ from utils.core import (  # noqa: E402
     compute_error_metrics,
     evaluate_risk,
     generate_demo_buoy_data,
+    generate_walk_forward_splits,
     parse_datetime_values,
+)
+from utils.stats import (  # noqa: E402
+    block_bootstrap_ci,
+    diebold_mariano_test,
 )
 
 DEFAULT_TARGETS = ("Wave_Height_Significant", "Wind_Speed")
@@ -433,6 +438,285 @@ def evaluate_backtest(
     return {"regression": regression, "risk": risk, "stratified": stratified}
 
 
+def _time_at(times, index) -> Optional[str]:
+    if times is None or index < 0 or index >= len(times):
+        return None
+    value = times.iloc[index]
+    if pd.isna(value):
+        return None
+    return str(value)
+
+
+def _fold_stat_summary(folds: Sequence[Dict], metric: str) -> Dict:
+    values = np.array(
+        [fold["metrics"].get(metric, float("nan")) for fold in folds],
+        dtype=float,
+    )
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        return {
+            "mean": float("nan"),
+            "std": float("nan"),
+            "min": float("nan"),
+            "max": float("nan"),
+        }
+    std = float(np.std(finite, ddof=1)) if finite.size > 1 else 0.0
+    return {
+        "mean": float(np.mean(finite)),
+        "std": std,
+        "min": float(np.min(finite)),
+        "max": float(np.max(finite)),
+    }
+
+
+def _validate_walk_forward_split(
+    split: Dict,
+    horizon: int,
+    gap: int,
+    n_pairs: int,
+) -> bool:
+    train_end = int(split["train_end"])
+    test_start = int(split["test_start"])
+    test_end = int(split["test_end"])
+    if train_end > test_start - gap:
+        raise RuntimeError("walk-forward split violates embargo constraint")
+    if train_end > test_start:
+        raise RuntimeError("walk-forward training must end before validation")
+    if np.intersect1d(split["train_indices"], split["test_indices"]).size:
+        raise RuntimeError("walk-forward split has overlapping indices")
+    if test_start < 0 or test_end > n_pairs:
+        raise RuntimeError("walk-forward split exceeds valid sample range")
+    train_label_end = train_end - 1 + horizon
+    test_target_start = test_start + horizon
+    if train_label_end >= test_target_start:
+        raise RuntimeError(
+            "walk-forward training labels overlap validation target period"
+        )
+    if gap < horizon:
+        raise RuntimeError(
+            "walk-forward embargo must be at least the forecast horizon"
+        )
+    return True
+
+
+def run_walk_forward_benchmark(
+    frame: pd.DataFrame,
+    targets: Sequence[str],
+    horizons: Sequence[int],
+    models: Sequence[str],
+    thresholds_map: Dict[str, Dict],
+    model_params: Dict[str, Dict],
+    source_description: str,
+    n_splits: int = 5,
+    mode: str = "expanding",
+    base_gap: int = 0,
+    train_window: Optional[int] = None,
+    bootstrap_samples: int = 1000,
+    block_length: int = 24,
+    confidence: float = 0.95,
+    bootstrap_seed: int = 2026,
+) -> Dict:
+    available_targets = [target for target in targets if target in frame.columns]
+    if not available_targets:
+        raise ValueError("資料中找不到任何可評測的目標參數")
+    times = frame["time"] if "time" in frame.columns else pd.Series(dtype="datetime64[ns]")
+    aligned_times = (
+        pd.Series(times).reset_index(drop=True)
+        if len(times) == len(frame) and len(frame) > 0
+        else None
+    )
+
+    splits_by_horizon = {}
+    splits_metadata = []
+    for horizon in horizons:
+        horizon = int(horizon)
+        n_pairs = len(frame) - horizon
+        if n_pairs < 2:
+            raise ValueError(
+                f"資料筆數不足以進行 {horizon}h 的 Walk-Forward 驗證"
+            )
+        effective_gap = int(base_gap) + horizon
+        splits = generate_walk_forward_splits(
+            n_samples=n_pairs,
+            n_splits=n_splits,
+            gap=effective_gap,
+            mode=mode,
+            train_window=train_window,
+        )
+        fold_splits = []
+        for split in splits:
+            if not _validate_walk_forward_split(
+                split, horizon=horizon, gap=effective_gap, n_pairs=n_pairs
+            ):
+                raise RuntimeError("walk-forward leakage check failed")
+            train_label_end = int(split["train_end"]) - 1 + horizon
+            test_target_start = int(split["test_start"]) + horizon
+            fold_splits.append({
+                "fold": int(split["fold"]),
+                "train_start_index": int(split["train_start"]),
+                "train_end_index": int(split["train_end"]),
+                "test_start_index": int(split["test_start"]),
+                "test_end_index": int(split["test_end"]),
+                "train_size": int(split["train_size"]),
+                "test_size": int(split["test_size"]),
+                "gap": int(effective_gap),
+                "train_last_label_index": int(train_label_end),
+                "test_target_start_index": int(test_target_start),
+                "train_last_label_time": _time_at(aligned_times, train_label_end),
+                "test_start_time": _time_at(aligned_times, test_target_start),
+                "test_end_time": _time_at(
+                    aligned_times, int(split["test_end"]) - 1 + horizon
+                ),
+                "leakage_check_passed": True,
+            })
+        splits_by_horizon[horizon] = splits
+        splits_metadata.append({
+            "horizon_hours": horizon,
+            "n_pairs": int(n_pairs),
+            "gap": int(effective_gap),
+            "n_splits": int(len(splits)),
+            "folds": fold_splits,
+        })
+
+    results_rows = []
+    for target in available_targets:
+        series = frame[target].to_numpy(dtype=float)
+        for horizon in horizons:
+            horizon = int(horizon)
+            splits = splits_by_horizon[horizon]
+            effective_gap = int(base_gap) + horizon
+            baseline_predictions = predict_persistence(series, horizon)
+            reference_pooled_parts = [
+                baseline_predictions[
+                    int(split["test_start"]) : int(split["test_end"])
+                ]
+                for split in splits
+            ]
+            reference_pooled = np.concatenate(reference_pooled_parts)
+            for model in models:
+                predictions = predict_model(
+                    model,
+                    series,
+                    horizon,
+                    model_params.get(model, {}),
+                )
+                fold_entries = []
+                pooled_pred_parts = []
+                pooled_actual_parts = []
+                for split in splits:
+                    test_start = int(split["test_start"])
+                    test_end = int(split["test_end"])
+                    fold_pred = predictions[test_start:test_end]
+                    fold_actual = series[
+                        test_start + horizon : test_end + horizon
+                    ]
+                    pooled_pred_parts.append(fold_pred)
+                    pooled_actual_parts.append(fold_actual)
+                    fold_metrics = _regression_metrics_block(fold_pred, fold_actual)
+                    train_label_end = int(split["train_end"]) - 1 + horizon
+                    test_target_start = test_start + horizon
+                    fold_entries.append({
+                        "fold": int(split["fold"]),
+                        "train_start_index": int(split["train_start"]),
+                        "train_end_index": int(split["train_end"]),
+                        "test_start_index": test_start,
+                        "test_end_index": test_end,
+                        "gap": int(effective_gap),
+                        "train_size": int(split["train_size"]),
+                        "test_size": int(split["test_size"]),
+                        "train_last_label_time": _time_at(
+                            aligned_times, train_label_end
+                        ),
+                        "test_start_time": _time_at(
+                            aligned_times, test_target_start
+                        ),
+                        "test_end_time": _time_at(
+                            aligned_times, test_end - 1 + horizon
+                        ),
+                        "metrics": fold_metrics,
+                    })
+
+                pooled_pred = (
+                    np.concatenate(pooled_pred_parts)
+                    if pooled_pred_parts
+                    else np.array([], dtype=float)
+                )
+                pooled_actual = (
+                    np.concatenate(pooled_actual_parts)
+                    if pooled_actual_parts
+                    else np.array([], dtype=float)
+                )
+                pooled_metrics = _regression_metrics_block(pooled_pred, pooled_actual)
+                bootstrap_intervals = {}
+                for metric in ("mae", "rmse"):
+                    bootstrap_intervals[metric] = block_bootstrap_ci(
+                        pooled_pred,
+                        pooled_actual,
+                        metric=metric,
+                        n_boot=bootstrap_samples,
+                        block_length=block_length,
+                        confidence=confidence,
+                        seed=bootstrap_seed,
+                    )
+                dm_results = {}
+                for loss in ("squared", "absolute"):
+                    dm = diebold_mariano_test(
+                        pooled_pred,
+                        reference_pooled,
+                        pooled_actual,
+                        loss=loss,
+                    )
+                    statistic = dm.get("statistic")
+                    if dm.get("degenerate") or statistic is None:
+                        preferred_forecast = None
+                    elif statistic < 0:
+                        preferred_forecast = model
+                    elif statistic > 0:
+                        preferred_forecast = "persistence"
+                    else:
+                        preferred_forecast = None
+                    dm_with_interpretation = dict(dm)
+                    dm_with_interpretation["preferred_forecast"] = preferred_forecast
+                    dm_results[loss] = dm_with_interpretation
+                results_rows.append({
+                    "target": target,
+                    "model": model,
+                    "horizon_hours": horizon,
+                    "gap": int(effective_gap),
+                    "fold_count": int(len(fold_entries)),
+                    "folds": fold_entries,
+                    "fold_summary": {
+                        metric: _fold_stat_summary(fold_entries, metric)
+                        for metric in ("mae", "rmse", "bias", "pearson_r")
+                    },
+                    "pooled": pooled_metrics,
+                    "bootstrap_ci_95": bootstrap_intervals,
+                    "dm_vs_persistence": dm_results,
+                })
+
+    metadata = {
+        "enabled": True,
+        "source": source_description,
+        "walk_forward_splits": int(n_splits),
+        "mode": str(mode),
+        "base_gap": int(base_gap),
+        "gap_rule": "effective_gap = base_gap + horizon_hours",
+        "rolling_window": int(train_window) if train_window is not None else None,
+        "bootstrap": {
+            "samples": int(bootstrap_samples),
+            "block_length": int(block_length),
+            "confidence": float(confidence),
+            "seed": int(bootstrap_seed),
+        },
+        "dm_reference_model": "persistence",
+        "dm_losses": ["squared", "absolute"],
+        "hac_estimator": "newey_west_bartlett",
+        "leakage_check_passed": True,
+        "splits_by_horizon": splits_metadata,
+    }
+    return _json_safe({"metadata": metadata, "results": results_rows})
+
+
 def _json_safe(value):
     if isinstance(value, dict):
         return {str(key): _json_safe(item) for key, item in value.items()}
@@ -533,6 +817,179 @@ def _format_ratio(value) -> str:
     if value is None:
         return "N/A"
     return f"{float(value):.4f}"
+
+
+def _format_ci(ci_block) -> str:
+    if not isinstance(ci_block, dict):
+        return "N/A"
+    low = ci_block.get("ci_low")
+    high = ci_block.get("ci_high")
+    if low is None or high is None:
+        return "N/A"
+    return f"[{_format_number(low)}, {_format_number(high)}]"
+
+
+def _format_mean_std(stat_block) -> str:
+    if not isinstance(stat_block, dict):
+        return "N/A"
+    mean = stat_block.get("mean")
+    std = stat_block.get("std")
+    if mean is None or std is None:
+        return "N/A"
+    return f"{_format_number(mean)} ± {_format_number(std)}"
+
+
+def _build_walk_forward_markdown(walk_forward: Dict) -> List[str]:
+    metadata = walk_forward["metadata"]
+    rows = walk_forward["results"]
+    bootstrap = metadata.get("bootstrap", {})
+    lines = [
+        "## Walk-Forward 滾動時序驗證（無資料洩漏）",
+        f"- 驗證模式：{metadata.get('mode')}（Fold 數：{metadata.get('walk_forward_splits')}）",
+        f"- Embargo 規則：{metadata.get('gap_rule')}（base_gap = {metadata.get('base_gap')}）",
+        "- 區塊自助法（Moving Block Bootstrap）："
+        f"n_boot = {bootstrap.get('samples')}，block_length = {bootstrap.get('block_length')}，"
+        f"信賴水準 = {bootstrap.get('confidence')}，seed = {bootstrap.get('seed')}",
+        "- Diebold-Mariano 檢定：參考模型為 Persistence，變異數採 Newey-West（Bartlett）HAC 估計，"
+        "並同時報告平方誤差與絕對誤差損失",
+        f"- 資料洩漏檢查：{'通過' if metadata.get('leakage_check_passed') else '未通過'}"
+        "（每個 fold 的訓練結束嚴格早於驗證開始，且訓練標籤不重疊驗證目標期間）",
+        "",
+        "### Walk-Forward 切分區間（依步長）",
+        "| 步長 | Fold | 訓練索引 [起,迄) | 驗證索引 [起,迄) | Embargo | 訓練最後標籤時間 | 驗證起始目標時間 | 洩漏檢查 |",
+        "|---:|---:|---|---|---:|---|---|---|",
+    ]
+    for split_info in metadata.get("splits_by_horizon", []):
+        horizon = split_info.get("horizon_hours")
+        for fold in split_info.get("folds", []):
+            lines.append(
+                "| {h}h | {fold} | [{ts}, {te}) | [{vs}, {ve}) | {gap} | {train_time} | {test_time} | {check} |".format(
+                    h=horizon,
+                    fold=fold.get("fold"),
+                    ts=fold.get("train_start_index"),
+                    te=fold.get("train_end_index"),
+                    vs=fold.get("test_start_index"),
+                    ve=fold.get("test_end_index"),
+                    gap=fold.get("gap"),
+                    train_time=fold.get("train_last_label_time") or "N/A",
+                    test_time=fold.get("test_start_time") or "N/A",
+                    check="通過" if fold.get("leakage_check_passed") else "未通過",
+                )
+            )
+    lines.append("")
+
+    target_order = list(dict.fromkeys(row["target"] for row in rows))
+    for target in target_order:
+        target_rows = [row for row in rows if row["target"] == target]
+        lines.append(f"## Walk-Forward 彙總：{TARGET_DISPLAY.get(target, target)}（{target}）")
+        lines.append("")
+        lines.append("### 匯總誤差、Fold 穩定性與 95% 區塊自助法信賴區間")
+        lines.append(
+            "| 步長 | 模型 | Fold 數 | 樣本數 | MAE | MAE 95% CI | RMSE | RMSE 95% CI | Fold MAE 均值 ± 標準差 | Fold RMSE 均值 ± 標準差 |"
+        )
+        lines.append("|---:|---|---:|---:|---:|---|---:|---|---|---|")
+        for horizon in sorted({row["horizon_hours"] for row in target_rows}):
+            for model in [row["model"] for row in target_rows if row["horizon_hours"] == horizon]:
+                matches = [
+                    row for row in target_rows
+                    if row["horizon_hours"] == horizon and row["model"] == model
+                ]
+                if not matches:
+                    continue
+                row = matches[0]
+                pooled = row.get("pooled", {})
+                intervals = row.get("bootstrap_ci_95", {})
+                summary = row.get("fold_summary", {})
+                lines.append(
+                    "| {h}h | {model_display} | {folds} | {count} | {mae} | {mae_ci} | {rmse} | {rmse_ci} | {fold_mae} | {fold_rmse} |".format(
+                        h=horizon,
+                        model_display=MODEL_DISPLAY.get(model, model),
+                        folds=row.get("fold_count"),
+                        count=pooled.get("count"),
+                        mae=_format_number(pooled.get("mae")),
+                        mae_ci=_format_ci(intervals.get("mae")),
+                        rmse=_format_number(pooled.get("rmse")),
+                        rmse_ci=_format_ci(intervals.get("rmse")),
+                        fold_mae=_format_mean_std(summary.get("mae")),
+                        fold_rmse=_format_mean_std(summary.get("rmse")),
+                    )
+                )
+        lines.append("")
+
+        loss_display = {
+            "squared": "平方誤差 (Squared)",
+            "absolute": "絕對誤差 (Absolute)",
+        }
+        lines.append("### 相對 Persistence 的 Diebold-Mariano 檢定量（HAC / Newey-West）")
+        lines.append(
+            "| 步長 | 模型 | 損失函數 | 樣本數 | 平均損失差 (模型−Persistence) | 長期變異數 | DM 統計量 | p-value | 顯著 (α=0.05) | 較優預測 |"
+        )
+        lines.append("|---:|---|---|---:|---:|---:|---:|---:|---|---|")
+        for horizon in sorted({row["horizon_hours"] for row in target_rows}):
+            for model in [row["model"] for row in target_rows if row["horizon_hours"] == horizon]:
+                matches = [
+                    row for row in target_rows
+                    if row["horizon_hours"] == horizon and row["model"] == model
+                ]
+                if not matches:
+                    continue
+                row = matches[0]
+                dm_block = row.get("dm_vs_persistence", {})
+                for loss in ("squared", "absolute"):
+                    dm = dm_block.get(loss, {})
+                    degenerate = bool(dm.get("degenerate"))
+                    preferred = dm.get("preferred_forecast")
+                    if degenerate or preferred is None:
+                        preferred_text = "無法判定（零差異退化）"
+                    elif preferred == "persistence":
+                        preferred_text = MODEL_DISPLAY.get("persistence", "Persistence 持續法")
+                    else:
+                        preferred_text = MODEL_DISPLAY.get(preferred, preferred)
+                    lines.append(
+                        "| {h}h | {model_display} | {loss_display} | {count} | {diff} | {var} | {stat} | {pval} | {sig} | {preferred} |".format(
+                            h=horizon,
+                            model_display=MODEL_DISPLAY.get(model, model),
+                            loss_display=loss_display.get(loss, loss),
+                            count=dm.get("count"),
+                            diff=_format_number(dm.get("mean_loss_diff")),
+                            var=_format_number(dm.get("long_run_variance")),
+                            stat=_format_number(dm.get("statistic")),
+                            pval=_format_number(dm.get("p_value")),
+                            sig="是" if dm.get("significant") else "否",
+                            preferred=preferred_text,
+                        )
+                    )
+        lines.append("")
+
+        lines.append("### 各 Fold 驗證誤差")
+        lines.append("| 步長 | 模型 | Fold | 訓練樣本 | 驗證樣本 | MAE | RMSE | Bias | Pearson r |")
+        lines.append("|---:|---|---:|---:|---:|---:|---:|---:|---:|")
+        for horizon in sorted({row["horizon_hours"] for row in target_rows}):
+            for model in [row["model"] for row in target_rows if row["horizon_hours"] == horizon]:
+                matches = [
+                    row for row in target_rows
+                    if row["horizon_hours"] == horizon and row["model"] == model
+                ]
+                if not matches:
+                    continue
+                row = matches[0]
+                for fold in row.get("folds", []):
+                    metrics = fold.get("metrics", {})
+                    lines.append(
+                        "| {h}h | {model_display} | {fold} | {train_size} | {test_size} | {mae} | {rmse} | {bias} | {r} |".format(
+                            h=horizon,
+                            model_display=MODEL_DISPLAY.get(model, model),
+                            fold=fold.get("fold"),
+                            train_size=fold.get("train_size"),
+                            test_size=fold.get("test_size"),
+                            mae=_format_number(metrics.get("mae")),
+                            rmse=_format_number(metrics.get("rmse")),
+                            bias=_format_number(metrics.get("bias")),
+                            r=_format_number(metrics.get("pearson_r")),
+                        )
+                    )
+        lines.append("")
+    return lines
 
 
 def build_markdown_report(results: Dict) -> str:
@@ -735,6 +1192,11 @@ def build_markdown_report(results: Dict) -> str:
                     )
         lines.append("")
 
+    walk_forward = results.get("walk_forward")
+    if walk_forward:
+        lines.append("")
+        lines.extend(_build_walk_forward_markdown(walk_forward))
+
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -817,6 +1279,59 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--trend-window", type=int, default=12, help="線性趨勢視窗（預設：12）")
     parser.add_argument("--alpha", type=float, default=0.3, help="指數平滑 alpha（預設：0.3）")
     parser.add_argument("--config", dest="config_path", default=None, help="選用 config.json 以覆寫風險門檻")
+    parser.add_argument(
+        "--walk-forward",
+        action="store_true",
+        help="啟用無資料洩漏 Walk-Forward 滾動時序驗證、95%% CI 與 Diebold-Mariano 檢定",
+    )
+    parser.add_argument(
+        "--walk-forward-splits",
+        type=int,
+        default=5,
+        help="Walk-Forward Fold 數（預設：5）",
+    )
+    parser.add_argument(
+        "--walk-forward-mode",
+        choices=("expanding", "rolling"),
+        default="expanding",
+        help="Walk-Forward 視窗模式（預設：expanding）",
+    )
+    parser.add_argument(
+        "--walk-forward-gap",
+        type=int,
+        default=0,
+        help="額外 embargo 步數；實際 gap = 此值 + 預測步長（預設：0）",
+    )
+    parser.add_argument(
+        "--walk-forward-window",
+        type=int,
+        default=None,
+        help="rolling 模式的固定訓練視窗長度（預設：沿用第一個 fold 訓練長度）",
+    )
+    parser.add_argument(
+        "--bootstrap-samples",
+        type=int,
+        default=1000,
+        help="區塊自助法重抽樣次數（預設：1000）",
+    )
+    parser.add_argument(
+        "--bootstrap-block-length",
+        type=int,
+        default=24,
+        help="區塊自助法區塊長度（預設：24）",
+    )
+    parser.add_argument(
+        "--bootstrap-seed",
+        type=int,
+        default=2026,
+        help="區塊自助法亂數種子（預設：2026）",
+    )
+    parser.add_argument(
+        "--confidence",
+        type=float,
+        default=0.95,
+        help="信賴區間水準（預設：0.95）",
+    )
     return parser
 
 
@@ -836,6 +1351,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--trend-window 必須至少為 2")
     if not 0.0 < args.alpha <= 1.0:
         parser.error("--alpha 必須介於 (0, 1]")
+    if args.walk_forward_splits < 1:
+        parser.error("--walk-forward-splits 必須為正整數")
+    if args.walk_forward_gap < 0:
+        parser.error("--walk-forward-gap 必須為非負整數")
+    if args.walk_forward_window is not None and args.walk_forward_window < 1:
+        parser.error("--walk-forward-window 必須為正整數")
+    if args.bootstrap_samples < 1:
+        parser.error("--bootstrap-samples 必須為正整數")
+    if args.bootstrap_block_length < 1:
+        parser.error("--bootstrap-block-length 必須為正整數")
+    if not 0.0 < args.confidence < 1.0:
+        parser.error("--confidence 必須介於 (0, 1)")
 
     thresholds_map = load_thresholds_config(args.config_path)
     model_params = {
@@ -865,6 +1392,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         model_params=model_params,
         source_description=source_description,
     )
+    if args.walk_forward:
+        try:
+            walk_forward = run_walk_forward_benchmark(
+                frame=frame,
+                targets=targets,
+                horizons=horizons,
+                models=models,
+                thresholds_map=thresholds_map,
+                model_params=model_params,
+                source_description=source_description,
+                n_splits=int(args.walk_forward_splits),
+                mode=args.walk_forward_mode,
+                base_gap=int(args.walk_forward_gap),
+                train_window=args.walk_forward_window,
+                bootstrap_samples=int(args.bootstrap_samples),
+                block_length=int(args.bootstrap_block_length),
+                confidence=float(args.confidence),
+                bootstrap_seed=int(args.bootstrap_seed),
+            )
+        except ValueError as error:
+            parser.error(str(error))
+        results["walk_forward"] = walk_forward
+        results = _json_safe(results)
     markdown = build_markdown_report(results)
 
     json_path, markdown_path = resolve_output_paths(args.output)
