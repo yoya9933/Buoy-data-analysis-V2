@@ -22,6 +22,7 @@ from utils.core import (
     generate_demo_buoy_data,
     parse_datetime_values,
     persistence_backtest,
+    resolve_risk_thresholds,
     safe_correlation,
     split_train_validation,
     to_naive_local,
@@ -169,6 +170,20 @@ class RiskTests(unittest.TestCase):
         self.assertEqual(evaluate_risk(1.0, {"warning": 2.0}), RISK_SAFE)
         self.assertEqual(evaluate_risk(5.0, {"danger": 4.0}), RISK_DANGER)
         self.assertEqual(evaluate_risk(5.0, {"danger": 4.0, "warning": 2.0}), RISK_DANGER)
+
+    def test_resolve_risk_thresholds_prefers_top_level_then_parameter_info(self):
+        top = {"Wave_Height_Significant": {"warning": 2.0, "danger": 4.0}}
+        info = {"Wave_Height_Significant": {"risk_thresholds": {"warning": 9.0}}}
+        self.assertEqual(
+            resolve_risk_thresholds("Wave_Height_Significant", top, info),
+            {"warning": 2.0, "danger": 4.0},
+        )
+        self.assertEqual(
+            resolve_risk_thresholds("Wave_Height_Significant", {}, info),
+            {"warning": 9.0},
+        )
+        self.assertEqual(resolve_risk_thresholds("unknown", top, info), {})
+        self.assertEqual(resolve_risk_thresholds("x", None, None), {})
 
 
 class SequenceTests(unittest.TestCase):

@@ -74,7 +74,9 @@ def parse_datetime_values(values, errors: str = "coerce") -> pd.Series:
         parsed = parsed.dt.tz_convert(LOCAL_TIMEZONE).dt.tz_localize(None)
     elif not pd.api.types.is_datetime64_any_dtype(parsed):
         # Mixed formats/offsets can yield an object series; normalise via UTC first.
-        utc_values = pd.to_datetime(series, errors=errors, utc=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            utc_values = pd.to_datetime(series, errors=errors, utc=True)
         parsed = utc_values.dt.tz_convert(LOCAL_TIMEZONE).dt.tz_localize(None)
     return parsed
 
@@ -260,6 +262,25 @@ def evaluate_risk(value, thresholds: Optional[Dict]) -> str:
     if warning is not None and numeric_value >= warning:
         return RISK_WARNING
     return RISK_SAFE
+
+
+def resolve_risk_thresholds(
+    param_key: str,
+    risk_thresholds: Optional[Dict] = None,
+    parameter_info: Optional[Dict] = None,
+) -> Dict:
+    """Resolve thresholds from the top-level map, falling back to parameter_info."""
+    if isinstance(risk_thresholds, dict):
+        candidate = risk_thresholds.get(param_key)
+        if isinstance(candidate, dict) and candidate:
+            return candidate
+    if isinstance(parameter_info, dict):
+        info = parameter_info.get(param_key)
+        if isinstance(info, dict):
+            candidate = info.get("risk_thresholds")
+            if isinstance(candidate, dict) and candidate:
+                return candidate
+    return {}
 
 
 def create_sequences(data, look_back: int):

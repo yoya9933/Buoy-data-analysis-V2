@@ -26,6 +26,7 @@ from utils.core import (
     analyze_data_quality as _core_analyze_data_quality,
     create_sequences as _core_create_sequences,
     evaluate_risk,
+    resolve_risk_thresholds,
     safe_correlation,
     split_train_validation,
 )
@@ -51,10 +52,18 @@ except ImportError:
 def analyze_data_quality(df, relevant_params):
     return _core_analyze_data_quality(df, relevant_params)
 
+def get_risk_thresholds_for_param(param_key):
+    """取得參數風險閾值，優先使用 config 的 RISK_THRESHOLDS，其次參數層級設定。"""
+    return resolve_risk_thresholds(
+        param_key,
+        st.session_state.get('risk_thresholds', {}) or {},
+        st.session_state.get('parameter_info', {}) or {},
+    )
+
+
 def assess_risk(value, param_key):
     """根據預測值、參數名稱和設定檔，回傳風險等級。"""
-    thresholds = st.session_state.get('risk_thresholds', {}) or {}
-    return evaluate_risk(value, thresholds.get(param_key))
+    return evaluate_risk(value, get_risk_thresholds_for_param(param_key))
 
 
 def get_local_model_paths(parameters: dict):
@@ -587,9 +596,7 @@ if st.sidebar.button("🌊 執行 LSTM 預測"):
         # <<< 修正順序：第二步，用這個 key 產生說明文字 >>>
         explanation_text = "此評估基於 `config.json` 中設定的風險閾值。"
         if param_key_in_config:
-            thresholds = (st.session_state.get('risk_thresholds', {}) or {}).get(param_key_in_config, {})
-            if not thresholds:
-                thresholds = st.session_state.get('parameter_info', {}).get(param_key_in_config, {}).get("risk_thresholds", {})
+            thresholds = get_risk_thresholds_for_param(param_key_in_config)
             if thresholds:
                 warning_level = thresholds.get("warning")
                 danger_level = thresholds.get("danger")
