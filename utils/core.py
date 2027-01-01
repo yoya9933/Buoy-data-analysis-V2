@@ -101,15 +101,30 @@ def parse_datetime_values(values, errors: str = "coerce") -> pd.Series:
     series = pd.Series(values)
     if series.empty:
         return pd.Series(pd.to_datetime(series, errors=errors))
+
+    def _parse_mixed():
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            return pd.to_datetime(series, errors=errors, format="mixed")
+
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
             parsed = pd.to_datetime(series, errors=errors)
     except (ValueError, TypeError):
         try:
-            parsed = pd.to_datetime(series, errors=errors, format="mixed")
+            parsed = _parse_mixed()
         except (ValueError, TypeError):
             parsed = pd.to_datetime(series, errors=errors, utc=True)
+    else:
+        non_empty = series.notna()
+        if series.dtype == object or pd.api.types.is_string_dtype(series):
+            non_empty = non_empty & series.astype(str).str.strip().ne("")
+        if (non_empty & parsed.isna()).any():
+            try:
+                parsed = _parse_mixed()
+            except (ValueError, TypeError):
+                pass
     if isinstance(parsed.dtype, pd.DatetimeTZDtype):
         parsed = parsed.dt.tz_convert(LOCAL_TIMEZONE).dt.tz_localize(None)
     elif not pd.api.types.is_datetime64_any_dtype(parsed):

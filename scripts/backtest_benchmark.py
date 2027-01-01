@@ -862,6 +862,16 @@ def _format_ci(ci_block) -> str:
     return f"[{_format_number(low)}, {_format_number(high)}]"
 
 
+def _confidence_label(confidence) -> str:
+    try:
+        value = float(confidence)
+    except (TypeError, ValueError):
+        value = 0.95
+    if not math.isfinite(value) or not 0.0 < value < 1.0:
+        value = 0.95
+    return f"{value * 100:g}%"
+
+
 def _format_mean_std(stat_block) -> str:
     if not isinstance(stat_block, dict):
         return "N/A"
@@ -876,6 +886,7 @@ def _build_walk_forward_markdown(walk_forward: Dict) -> List[str]:
     metadata = walk_forward["metadata"]
     rows = walk_forward["results"]
     bootstrap = metadata.get("bootstrap", {})
+    confidence_label = _confidence_label(bootstrap.get("confidence"))
     lines = [
         "## Walk-Forward 滾動時序驗證（無資料洩漏）",
         f"- 驗證模式：{metadata.get('mode')}（Fold 數：{metadata.get('walk_forward_splits')}）",
@@ -916,9 +927,9 @@ def _build_walk_forward_markdown(walk_forward: Dict) -> List[str]:
         target_rows = [row for row in rows if row["target"] == target]
         lines.append(f"## Walk-Forward 彙總：{TARGET_DISPLAY.get(target, target)}（{target}）")
         lines.append("")
-        lines.append("### 匯總誤差、Fold 穩定性與 95% 區塊自助法信賴區間")
+        lines.append(f"### 匯總誤差、Fold 穩定性與 {confidence_label} 區塊自助法信賴區間")
         lines.append(
-            "| 步長 | 模型 | Fold 數 | 樣本數 | MAE | MAE 95% CI | RMSE | RMSE 95% CI | Fold MAE 均值 ± 標準差 | Fold RMSE 均值 ± 標準差 |"
+            f"| 步長 | 模型 | Fold 數 | 樣本數 | MAE | MAE {confidence_label} CI | RMSE | RMSE {confidence_label} CI | Fold MAE 均值 ± 標準差 | Fold RMSE 均值 ± 標準差 |"
         )
         lines.append("|---:|---|---:|---:|---:|---|---:|---|---|---|")
         for horizon in sorted({row["horizon_hours"] for row in target_rows}):
@@ -1315,7 +1326,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--walk-forward",
         action="store_true",
-        help="啟用無資料洩漏 Walk-Forward 滾動時序驗證、95%% CI 與 Diebold-Mariano 檢定",
+        help="啟用無資料洩漏 Walk-Forward 滾動時序驗證、區塊自助法 CI 與 Diebold-Mariano 檢定",
     )
     parser.add_argument(
         "--walk-forward-splits",

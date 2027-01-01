@@ -458,6 +458,29 @@ class WalkForwardBenchmarkTests(unittest.TestCase):
                 differs_from_global = True
         self.assertTrue(differs_from_global)
 
+    def test_walk_forward_markdown_uses_configured_confidence_label(self):
+        frame = benchmark.generate_benchmark_demo_data(hours=120, seed=4)
+        output = benchmark.run_walk_forward_benchmark(
+            frame=frame,
+            targets=["Wind_Speed"],
+            horizons=[1],
+            models=["persistence"],
+            thresholds_map={"Wind_Speed": {"warning": 10.0, "danger": 17.0}},
+            model_params={"persistence": {}},
+            source_description="confidence-label-test",
+            n_splits=2,
+            bootstrap_samples=10,
+            block_length=6,
+            confidence=0.8,
+            bootstrap_seed=7,
+        )
+        report = "\n".join(benchmark._build_walk_forward_markdown(output))
+        self.assertIn("80% 區塊自助法信賴區間", report)
+        self.assertIn("MAE 80% CI", report)
+        self.assertIn("RMSE 80% CI", report)
+        self.assertNotIn("95% CI", report)
+        self.assertNotIn("95% 區塊", report)
+
     def test_walk_forward_requires_enough_samples(self):
         frame = benchmark.generate_benchmark_demo_data(hours=24, seed=1)
         with self.assertRaises(ValueError):
@@ -545,6 +568,25 @@ class WalkForwardCliTests(unittest.TestCase):
             self.assertIn("Diebold-Mariano", report)
             self.assertIn("Newey-West", report)
             self.assertIn("無法判定（零差異退化）", report)
+
+    def test_cli_walk_forward_confidence_is_reflected_in_markdown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = os.path.join(tmp, "confidence")
+            self._run(
+                "--hours", "120",
+                "--walk-forward",
+                "--walk-forward-splits", "2",
+                "--bootstrap-samples", "20",
+                "--bootstrap-block-length", "12",
+                "--confidence", "0.8",
+                "--output", output,
+            )
+            report = Path(output, "backtest_report.md").read_text(encoding="utf-8")
+            self.assertIn("80% 區塊自助法信賴區間", report)
+            self.assertIn("MAE 80% CI", report)
+            self.assertIn("RMSE 80% CI", report)
+            self.assertNotIn("95% CI", report)
+            self.assertNotIn("95% 區塊", report)
 
     def test_cli_walk_forward_rolling_and_invalid_options(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -107,6 +107,14 @@ class TimeParsingTests(unittest.TestCase):
         self.assertEqual(parsed.iloc[0], pd.Timestamp("2024-01-01 00:00:00"))
         self.assertEqual(parsed.iloc[1], pd.Timestamp("2024-01-01 01:00:00"))
 
+    def test_mixed_time_formats_are_all_parsed(self):
+        parsed = parse_datetime_values(
+            pd.Series(["2025-01-01 00:00:00", "2025/01/01 01:00:00", None])
+        )
+        self.assertEqual(parsed.iloc[0], pd.Timestamp("2025-01-01 00:00:00"))
+        self.assertEqual(parsed.iloc[1], pd.Timestamp("2025-01-01 01:00:00"))
+        self.assertTrue(pd.isna(parsed.iloc[2]))
+
     def test_timezone_aware_converts_to_local_naive(self):
         parsed = parse_datetime_values(
             pd.Series(["2024-01-01T00:00:00+08:00", "2024-01-01T01:00:00+08:00"])
