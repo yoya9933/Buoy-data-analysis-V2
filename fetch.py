@@ -383,21 +383,26 @@ def _read_existing_rows(output):
 
 
 def _merge_rows(existing_rows, new_rows):
-    """Merge rows by timestamp, keeping the newest observation deterministically."""
+    """Merge rows by station ID and timestamp, keeping the newest deterministically."""
     timed_rows = {}
     untimed_rows = []
     untimed_keys = {}
 
+    def _station_key(row):
+        return str(row.get("StationID", "") or "").strip()
+
     def _add(row):
+        station_key = _station_key(row)
         time_key = _parse_time_key(row.get("time"))
         if time_key is not None:
-            timed_rows[time_key] = row
+            timed_rows[(time_key, station_key)] = row
             return
         raw_time = str(row.get("time", "")).strip()
         if raw_time:
-            position = untimed_keys.get(raw_time)
+            key = (raw_time, station_key)
+            position = untimed_keys.get(key)
             if position is None:
-                untimed_keys[raw_time] = len(untimed_rows)
+                untimed_keys[key] = len(untimed_rows)
                 untimed_rows.append(row)
             else:
                 untimed_rows[position] = row

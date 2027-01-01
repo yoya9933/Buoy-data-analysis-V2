@@ -118,6 +118,24 @@ class SpikeAndGapTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             detect_spikes([1.0, 2.0], threshold=-1.0)
 
+    def test_direction_spikes_use_circular_angular_difference(self):
+        wrap = detect_spikes(
+            [359.0, 1.0, 359.0, 1.0] * 3,
+            param="Wind_Direction",
+        )
+        self.assertEqual(wrap["spike_count"], 0)
+        self.assertAlmostEqual(wrap["max_abs_jump"], 2.0)
+
+        large = detect_spikes([350.0, 100.0, 350.0], param="Wave_Main_Direction")
+        self.assertEqual(large["spike_count"], 2)
+        self.assertAlmostEqual(large["max_abs_jump"], 110.0)
+
+        current = detect_spikes([0.0, 360.0, 0.0], param="Current_Direction")
+        self.assertEqual(current["spike_count"], 0)
+        self.assertAlmostEqual(current["max_abs_jump"], 0.0)
+        non_direction = detect_spikes([1.0, 359.0], threshold=90.0)
+        self.assertEqual(non_direction["spike_count"], 1)
+
     def test_missing_runs_count_nan_and_sentinels(self):
         report = summarize_missing_runs([1.0, np.nan, -99.0, 2.0, np.nan, np.nan, 3.0])
         self.assertEqual(report["total_records"], 7)
@@ -232,6 +250,21 @@ class StratifiedBenchmarkTests(unittest.TestCase):
         self.assertEqual(missed["false_negative_rate"], 1.0)
         self.assertEqual(missed["false_positive_rate"], 1.0)
         self.assertEqual(missed["specificity"], 0.0)
+        self.assertEqual(missed["f1"], 0.0)
+
+        missed_only = benchmark.compute_risk_metrics(
+            [1.0, 1.0], [4.0, 1.0], self.THRESHOLDS
+        )
+        self.assertEqual(missed_only["binary_confusion_matrix"], {"tp": 0, "fp": 0, "fn": 1, "tn": 1})
+        self.assertIsNone(missed_only["precision"])
+        self.assertEqual(missed_only["f1"], 0.0)
+
+        false_positive_only = benchmark.compute_risk_metrics(
+            [4.0, 1.0], [1.0, 1.0], self.THRESHOLDS
+        )
+        self.assertEqual(false_positive_only["binary_confusion_matrix"], {"tp": 0, "fp": 1, "fn": 0, "tn": 1})
+        self.assertIsNone(false_positive_only["recall"])
+        self.assertEqual(false_positive_only["f1"], 0.0)
 
     def test_classify_season_months_and_invalid(self):
         for month in (1, 3, 10, 12):
@@ -307,7 +340,7 @@ class StratifiedBenchmarkTests(unittest.TestCase):
         summer_count = season[benchmark.SEASON_SOUTHWEST]["count"]
         self.assertEqual(winter_count + summer_count, result["regression"]["count"])
         self.assertEqual(winter_count, 2)
-        self.assertEqual(summer_count, 2)
+        self.assertEqual(summer_count, 1)
         empty = benchmark.evaluate_backtest(
             series=series, model="persistence", horizon=10, params={},
             thresholds=self.THRESHOLDS, times=times,

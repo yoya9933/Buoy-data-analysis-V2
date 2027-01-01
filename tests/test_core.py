@@ -75,6 +75,31 @@ class NumericCleaningTests(unittest.TestCase):
         self.assertGreaterEqual(len(PHYSICAL_BOUNDS), 8)
         self.assertIn(-99.0, MISSING_SENTINELS)
 
+    def test_missing_sentinels_are_parameter_specific(self):
+        pressure = clean_numeric_series(
+            pd.Series([999.0, 901.25, 9999.0, -99.0, np.nan]),
+            param="Air_Pressure",
+        )
+        self.assertAlmostEqual(pressure.iloc[0], 999.0)
+        self.assertAlmostEqual(pressure.iloc[1], 901.25)
+        self.assertTrue(pd.isna(pressure.iloc[2]))
+        self.assertTrue(pd.isna(pressure.iloc[3]))
+        self.assertTrue(pd.isna(pressure.iloc[4]))
+
+        wave = clean_numeric_series(pd.Series([999.0, 1.0]), param="Wave_Height_Significant")
+        self.assertTrue(pd.isna(wave.iloc[0]))
+        self.assertAlmostEqual(wave.iloc[1], 1.0)
+
+        frame = pd.DataFrame({
+            "Air_Pressure": [999.0, 1010.0, 9999.0],
+            "Wave_Height_Significant": [999.0, 1.0, 2.0],
+        })
+        quality = analyze_data_quality(frame)
+        self.assertEqual(quality["Air_Pressure"]["missing_count"], 1)
+        self.assertEqual(quality["Air_Pressure"]["valid_count"], 2)
+        self.assertEqual(quality["Air_Pressure"]["sentinel_count"], 1)
+        self.assertEqual(quality["Wave_Height_Significant"]["sentinel_count"], 1)
+
 
 class TimeParsingTests(unittest.TestCase):
     def test_naive_strings_parse(self):
@@ -117,6 +142,17 @@ class WindroseTests(unittest.TestCase):
         self.assertIsNone(build_windrose_data(pd.DataFrame({"Wind_Speed": [5.0]})))
         all_bad = pd.DataFrame({"Wind_Speed": [-99.0], "Wind_Direction": [-999.0]})
         self.assertIsNone(build_windrose_data(all_bad))
+
+    def test_missing_direction_is_not_treated_as_north(self):
+        frame = pd.DataFrame({
+            "Wind_Speed": [5.0, 5.0, 5.0],
+            "Wind_Direction": [0.0, np.nan, 360.0],
+        })
+        rose = build_windrose_data(frame)
+        totals = rose.groupby("direction_bin", observed=True)["frequency"].sum()
+        self.assertEqual(int(totals.sum()), 2)
+        self.assertEqual(int(totals["N"]), 2)
+        self.assertAlmostEqual(rose["percentage"].sum(), 100.0, places=6)
 
 
 class NavigabilityTests(unittest.TestCase):

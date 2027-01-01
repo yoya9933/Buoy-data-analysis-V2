@@ -12,6 +12,11 @@ import numpy as np
 import pandas as pd
 
 MISSING_SENTINELS = (-99.0, -999.0, -9999.0, 999.0, 9999.0)
+DIRECTION_PARAMS = frozenset({
+    "Wind_Direction",
+    "Wave_Main_Direction",
+    "Current_Direction",
+})
 
 PHYSICAL_BOUNDS = {
     "Wave_Height_Significant": (0.0, 30.0),
@@ -58,14 +63,28 @@ SPIKE_THRESHOLDS = {
 }
 
 
+def get_missing_sentinels(param: Optional[str] = None) -> tuple:
+    """Return missing-value sentinels valid for a specific parameter."""
+    values = tuple(float(v) for v in MISSING_SENTINELS)
+    if param is None:
+        return values
+    bounds = PHYSICAL_BOUNDS.get(param)
+    if bounds is None:
+        return values
+    lower, upper = bounds
+    return tuple(v for v in values if not (lower <= v <= upper))
+
+
 def clean_numeric_series(
     series: pd.Series,
     param: Optional[str] = None,
-    sentinels: Sequence[float] = MISSING_SENTINELS,
+    sentinels: Optional[Sequence[float]] = None,
     bounds: Optional[Sequence[float]] = None,
 ) -> pd.Series:
     """Coerce a series to numeric and convert missing/implausible values to NaN."""
     cleaned = pd.to_numeric(pd.Series(series), errors="coerce").astype(float)
+    if sentinels is None:
+        sentinels = get_missing_sentinels(param)
     if sentinels:
         cleaned = cleaned.mask(cleaned.isin([float(v) for v in sentinels]))
     cleaned = cleaned.mask(~np.isfinite(cleaned))
@@ -139,7 +158,8 @@ def analyze_data_quality(df: pd.DataFrame, relevant_params: Optional[Iterable[st
             continue
 
         numeric = pd.to_numeric(original, errors="coerce").astype(float)
-        sentinel_mask = numeric.isin([float(v) for v in MISSING_SENTINELS])
+        sentinels = get_missing_sentinels(param_col)
+        sentinel_mask = numeric.isin([float(v) for v in sentinels])
         missing_mask = numeric.isna() | sentinel_mask
         missing_count = int(missing_mask.sum())
         valid_count = int(total_records - missing_count)
@@ -235,6 +255,7 @@ def detect_frozen_sensor(
     series,
     min_run: int = DEFAULT_FROZEN_MIN_RUN,
     tolerance: float = 1e-9,
+    param: Optional[str] = None,
 ) -> Dict:
     """Detect consecutive runs of identical finite values (stuck sensor)."""
     min_run = int(min_run)
@@ -243,7 +264,7 @@ def detect_frozen_sensor(
     tolerance_value = _as_finite_float(tolerance)
     if tolerance_value is None or tolerance_value < 0.0:
         raise ValueError("tolerance must be a finite non-negative number")
-    values = clean_numeric_series(series).to_numpy(dtype=float)
+    values = clean_numeric_series(series, param=param).to_numpy(dtype=float)
     total = len(values)
     frozen_mask = np.zeros(total, dtype=bool)
     runs = []
@@ -316,6 +337,9 @@ def detect_spikes(
     jumps = np.full(total - 1, np.nan, dtype=float)
     both_valid = np.isfinite(values[:-1]) & np.isfinite(values[1:])
     jumps[both_valid] = values[1:][both_valid] - values[:-1][both_valid]
+    if param in DIRECTION_PARAMS:
+        absolute_jumps = np.abs(jumps)
+        jumps = np.minimum(absolute_jumps, 360.0 - absolute_jumps)
     finite_jumps = np.isfinite(jumps)
     compared_count = int(finite_jumps.sum())
     spike_mask = finite_jumps & (np.abs(jumps) > threshold_value)
@@ -333,12 +357,16 @@ def detect_spikes(
     }
 
 
-def summarize_missing_runs(series, min_length: int = 1) -> Dict:
+def summarize_missing_runs(
+    series,
+    min_length: int = 1,
+    param: Optional[str] = None,
+) -> Dict:
     """Summarise consecutive missing-value runs (NaN/sentinel/invalid)."""
     min_length = int(min_length)
     if min_length < 1:
         raise ValueError("min_length must be a positive integer")
-    values = clean_numeric_series(series).to_numpy(dtype=float)
+    values = clean_numeric_series(series, param=param).to_numpy(dtype=float)
     total = len(values)
     missing_mask = ~np.isfinite(values)
     runs = []
@@ -470,7 +498,7 @@ def build_anomaly_report(
         raw = df[param]
         total = len(raw)
         numeric = pd.to_numeric(pd.Series(raw), errors="coerce").astype(float)
-        numeric = numeric.mask(numeric.isin([float(v) for v in MISSING_SENTINELS]))
+        numeric = numeric.mask(numeric.isin(list(get_missing_sentinels(param))))
         numeric = numeric.mask(~np.isfinite(numeric))
         bounds = PHYSICAL_BOUNDS.get(param)
         if bounds is not None:
@@ -483,9 +511,9 @@ def build_anomaly_report(
         missing_count = int(missing_mask.sum())
         valid_count = int(total - missing_count)
 
-        missing_runs = summarize_missing_runs(numeric)
+        missing_runs = summarize_missing_runs(numeric, param=param)
         spikes = detect_spikes(numeric, threshold=thresholds.get(param), param=param)
-        frozen = detect_frozen_sensor(numeric, min_run=frozen_min_run)
+        frozen = detect_frozen_sensor(numeric, min_run=frozen_min_run, param=param)
         anomaly_points = spikes["spike_count"] + frozen["frozen_points"] + out_of_range_count
         quality_score = compute_quality_score(total, missing_count, anomaly_points)
         scores.append(quality_score)
@@ -563,8 +591,8 @@ def build_windrose_data(df: pd.DataFrame) -> Optional[pd.DataFrame]:
 
     speed = clean_numeric_series(df["Wind_Speed"], param="Wind_Speed")
     direction = clean_numeric_series(df["Wind_Direction"], param="Wind_Direction")
-    # Direction 360 is equivalent to 0.
-    direction = direction.where(direction < 360.0, 0.0)
+    # Direction 360 is equivalent to 0; missing directions stay missing.
+    direction = direction.mask(direction == 360.0, 0.0)
     frame = pd.DataFrame({"Wind_Speed": speed, "Wind_Direction": direction}).dropna()
     if frame.empty:
         return None

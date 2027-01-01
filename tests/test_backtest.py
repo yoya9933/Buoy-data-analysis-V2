@@ -132,10 +132,44 @@ class DatasetTests(unittest.TestCase):
     def test_load_csv_missing_time_header_raises(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "bad.csv")
-            with open(path, "w", encoding="utf-8") as handle:
+            with open(path, "w", encoding="utf-8", newline="") as handle:
                 handle.write("a,b\n1,2\n")
             with self.assertRaises(ValueError):
                 benchmark.load_observations_csv(path)
+
+    def test_evaluate_backtest_aligns_horizon_by_elapsed_time(self):
+        series = [1.0, 2.0, 10.0, 4.0]
+        times = pd.to_datetime([
+            "2024-01-01 00:00", "2024-01-01 01:00",
+            "2024-01-01 03:00", "2024-01-01 04:00",
+        ])
+        result = benchmark.evaluate_backtest(
+            series=series,
+            model="persistence",
+            horizon=1,
+            params={},
+            thresholds={"warning": 3.0, "danger": 8.0},
+            times=times,
+        )
+        self.assertEqual(result["regression"]["count"], 2)
+        self.assertAlmostEqual(result["regression"]["mae"], 3.5)
+        self.assertEqual(result["risk"]["count"], 2)
+        self.assertEqual(result["risk"]["binary_confusion_matrix"]["tp"], 1)
+        self.assertEqual(result["risk"]["binary_confusion_matrix"]["tn"], 1)
+
+        horizon_two = benchmark.evaluate_backtest(
+            series=[1.0, 2.0, 3.0, 4.0],
+            model="persistence",
+            horizon=2,
+            params={},
+            thresholds={"warning": 5.0, "danger": 8.0},
+            times=pd.to_datetime([
+                "2024-01-01 00:00", "2024-01-01 01:00",
+                "2024-01-01 02:00", "2024-01-01 04:00",
+            ]),
+        )
+        self.assertEqual(horizon_two["regression"]["count"], 2)
+        self.assertAlmostEqual(horizon_two["regression"]["mae"], 1.5)
 
 
 class CliTests(unittest.TestCase):

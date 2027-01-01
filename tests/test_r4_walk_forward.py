@@ -408,6 +408,56 @@ class WalkForwardBenchmarkTests(unittest.TestCase):
                 self.assertEqual(fold["train_end_index"] - fold["train_start_index"], 24)
                 self.assertLess(fold["train_end_index"], fold["test_start_index"])
 
+    def test_run_walk_forward_rolling_initializes_state_per_fold(self):
+        hours = 180
+        values = np.full(hours, 5.0, dtype=float)
+        values[:22] = 100.0
+        frame = pd.DataFrame({
+            "time": pd.date_range("2024-01-01", periods=hours, freq="h"),
+            "Wind_Speed": values,
+        })
+        output = benchmark.run_walk_forward_benchmark(
+            frame=frame,
+            targets=["Wind_Speed"],
+            horizons=[1],
+            models=["exp_smoothing"],
+            thresholds_map={"Wind_Speed": {"warning": 10.0, "danger": 17.0}},
+            model_params={"exp_smoothing": {"alpha": 0.05}},
+            source_description="rolling-state-test",
+            n_splits=3,
+            mode="rolling",
+            train_window=24,
+            bootstrap_samples=20,
+            block_length=8,
+            bootstrap_seed=5,
+        )
+        row = output["results"][0]
+        self.assertEqual(row["fold_count"], 3)
+        global_predictions = benchmark.predict_model(
+            "exp_smoothing", values, 1, {"alpha": 0.05}
+        )
+        differs_from_global = False
+        for fold in row["folds"]:
+            start = fold["train_start_index"]
+            test_start = fold["test_start_index"]
+            test_end = fold["test_end_index"]
+            fold_series = values[start:test_end]
+            fold_predictions = benchmark.predict_model(
+                "exp_smoothing", fold_series, 1, {"alpha": 0.05}
+            )
+            offset = test_start - start
+            expected_predictions = fold_predictions[offset : offset + (test_end - test_start)]
+            expected_actual = values[test_start + 1 : test_end + 1]
+            expected = benchmark._regression_metrics_block(
+                expected_predictions, expected_actual
+            )
+            self.assertAlmostEqual(fold["metrics"]["mae"], expected["mae"], places=5)
+            self.assertAlmostEqual(fold["metrics"]["rmse"], expected["rmse"], places=5)
+            global_slice = global_predictions[test_start:test_end]
+            if not np.allclose(expected_predictions, global_slice):
+                differs_from_global = True
+        self.assertTrue(differs_from_global)
+
     def test_walk_forward_requires_enough_samples(self):
         frame = benchmark.generate_benchmark_demo_data(hours=24, seed=1)
         with self.assertRaises(ValueError):

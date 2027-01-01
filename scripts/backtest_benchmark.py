@@ -316,8 +316,10 @@ def compute_risk_metrics(predicted, actual, thresholds: Dict) -> Dict:
 
     precision = _ratio(tp, tp + fp)
     recall = _ratio(tp, tp + fn)
-    if precision is None or recall is None:
+    if tp + fp + fn == 0:
         f1 = None
+    elif tp == 0 or precision is None or recall is None:
+        f1 = 0.0
     elif precision + recall == 0:
         f1 = 0.0
     else:
@@ -431,7 +433,28 @@ def evaluate_backtest(
     if times is not None:
         time_series = pd.Series(times).reset_index(drop=True)
         if len(time_series) >= len(values):
-            target_times = time_series.iloc[horizon : horizon + len(targets)]
+            parsed_times = parse_datetime_values(
+                time_series.iloc[: len(values)].reset_index(drop=True)
+            )
+            target_lookup = {}
+            for index, stamp in enumerate(parsed_times):
+                if not pd.isna(stamp):
+                    target_lookup.setdefault(stamp, index)
+            origin_indices = []
+            target_indices = []
+            horizon_delta = pd.Timedelta(hours=horizon)
+            for index, stamp in enumerate(parsed_times):
+                if pd.isna(stamp):
+                    continue
+                target_index = target_lookup.get(stamp + horizon_delta)
+                if target_index is not None and target_index > index:
+                    origin_indices.append(index)
+                    target_indices.append(target_index)
+            origin_array = np.asarray(origin_indices, dtype=int)
+            target_array = np.asarray(target_indices, dtype=int)
+            origins = predictions[origin_array]
+            targets = values[target_array]
+            target_times = parsed_times.iloc[target_array].reset_index(drop=True)
     regression = _regression_metrics_block(origins, targets)
     risk = compute_risk_metrics(origins, targets, thresholds)
     stratified = compute_stratified_metrics(origins, targets, thresholds, target_times)
@@ -594,19 +617,29 @@ def run_walk_forward_benchmark(
             ]
             reference_pooled = np.concatenate(reference_pooled_parts)
             for model in models:
-                predictions = predict_model(
-                    model,
-                    series,
-                    horizon,
-                    model_params.get(model, {}),
-                )
+                model_params_for_model = model_params.get(model, {})
                 fold_entries = []
                 pooled_pred_parts = []
                 pooled_actual_parts = []
                 for split in splits:
                     test_start = int(split["test_start"])
                     test_end = int(split["test_end"])
-                    fold_pred = predictions[test_start:test_end]
+                    prediction_start = (
+                        int(split["train_start"])
+                        if str(mode).strip().lower() == "rolling"
+                        else 0
+                    )
+                    fold_series = series[prediction_start:test_end]
+                    fold_model_predictions = predict_model(
+                        model,
+                        fold_series,
+                        horizon,
+                        model_params_for_model,
+                    )
+                    offset = test_start - prediction_start
+                    fold_pred = fold_model_predictions[
+                        offset : offset + (test_end - test_start)
+                    ]
                     fold_actual = series[
                         test_start + horizon : test_end + horizon
                     ]

@@ -141,6 +141,29 @@ class ParseCsvTests(unittest.TestCase):
             fetch.parse_to_csv(None, "1456")
             self.assertEqual(os.listdir(tmp), [])
 
+    def test_parse_to_csv_keeps_different_stations_at_same_timestamp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_output = fetch.OUTPUT
+            fetch.OUTPUT = os.path.join(tmp, "buoy")
+            self.addCleanup(setattr, fetch, "OUTPUT", old_output)
+            device_id = "1456"
+            rows = [
+                {"StationID": "466920", "time": "2024-01-01T00:00:00+08:00", "Wave_Height_Significant": "1.0"},
+                {"StationID": "466940", "time": "2024-01-01T00:00:00+08:00", "Wave_Height_Significant": "2.0"},
+                {"StationID": "466920", "time": "2024-01-01T08:00:00+08:00", "Wave_Height_Significant": "1.5"},
+            ]
+            fetch.parse_to_csv(rows, device_id)
+            output = os.path.join(fetch.OUTPUT, device_id, f"{datetime.now().strftime('%Y%m')}.csv")
+            with open(output, encoding="utf-8", newline="") as handle:
+                data_rows = list(csv.reader(handle))[3:]
+            station_index = fetch.CSV_COLUMNS.index("StationID")
+            wave_index = fetch.CSV_COLUMNS.index("Wave_Height_Significant")
+            self.assertEqual(len(data_rows), 3)
+            self.assertEqual(
+                {(row[station_index], row[wave_index]) for row in data_rows},
+                {("466920", "1.0"), ("466940", "2.0"), ("466920", "1.5")},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
