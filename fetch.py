@@ -142,13 +142,19 @@ def request_json(url: str, source: str = "nodass", params: Optional[dict] = None
             return response.json()
         except (requests.RequestException, ValueError) as exc:
             last_error = exc
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
             print(f"⚠️ Attempt {attempt} failed: {exc}")
+            # 4xx errors other than rate limiting will not succeed on retry.
+            if status_code is not None and 400 <= status_code < 500 and status_code != 429:
+                break
             if attempt < MAX_RETRIES:
                 time.sleep(5)
     raise RuntimeError(f"All retries failed for URL: {url}") from last_error
 
 
 def iter_time_windows(start_time: datetime, end_time: datetime, max_hours: int = 24):
+    if max_hours is None or max_hours <= 0:
+        raise ValueError("max_hours must be a positive number")
     current = start_time
     while current < end_time:
         window_end = min(current + timedelta(hours=max_hours), end_time)
@@ -325,6 +331,8 @@ def parse_to_csv(data, device_id):
             writer.writerow(header_units)
 
         for row in rows:
+            if not isinstance(row, dict):
+                continue
             filtered = {key: row.get(key, "") for key in CSV_COLUMNS}
             writer.writerow(filtered)
             print(f"📝 Appended row: {filtered}")
